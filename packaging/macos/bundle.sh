@@ -10,7 +10,18 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 OUT=target/package
 APP="$OUT/sift.app"
 rm -rf "$APP" && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/sift-app target/release/sift "$APP/Contents/MacOS/"
+# One app for both kinds of Mac: Apple silicon and Intel builds joined
+# with lipo (the Intel half is built here if it isn't yet).
+ARCH=$(uname -m)
+if rustup target list --installed 2>/dev/null | grep -q x86_64-apple-darwin && [ "$ARCH" = arm64 ]; then
+  cargo build --release --target x86_64-apple-darwin -p sift-app -p sift-cli
+  for b in sift-app sift; do
+    lipo -create target/release/$b target/x86_64-apple-darwin/release/$b -output "$APP/Contents/MacOS/$b"
+  done
+  ARCH=universal
+else
+  cp target/release/sift-app target/release/sift "$APP/Contents/MacOS/"
+fi
 # The icon, made here with Apple's own tools.
 SET="$OUT/sift.iconset"
 rm -rf "$SET" && mkdir -p "$SET"
@@ -22,7 +33,7 @@ iconutil -c icns "$SET" -o "$APP/Contents/Resources/sift.icns"
 sed "s/VERSION/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
 # An ad-hoc signature: needed to run on Apple silicon at all.
 codesign --force --deep --sign - "$APP"
-DMG="$OUT/sift-macos-$(uname -m).dmg"
+DMG="$OUT/sift-macos-$ARCH.dmg"
 rm -f "$DMG"
 hdiutil create -volname sift -srcfolder "$APP" -ov -format UDZO "$DMG"
 echo "$DMG"

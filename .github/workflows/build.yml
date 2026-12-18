@@ -1,4 +1,5 @@
-# Builds and tests sift on Linux, macOS (Apple silicon) and Windows, on
+# Builds and tests sift on Linux and Windows (x86-64 and ARM) and macOS
+# (one universal app for Apple silicon and Intel), on
 # GitHub's machines. Runs on every push to main and by hand (Actions →
 # Build → Run workflow); the packages are under the run's Artifacts. A tag
 # like v0.1.0 also makes a draft release with them.
@@ -26,18 +27,33 @@ jobs:
       matrix:
         include:
           - os: ubuntu-24.04
+            name: linux-x86_64
+            package: sh packaging/linux/package.sh
+            files: target/package/*.tar.gz
+          - os: ubuntu-24.04-arm
+            name: linux-aarch64
             package: sh packaging/linux/package.sh
             files: target/package/*.tar.gz
           - os: macos-latest
+            name: macos-universal
+            # Intel too: built alongside and joined into one app.
+            targets: x86_64-apple-darwin
             package: sh packaging/macos/bundle.sh
             files: target/package/*.dmg
           - os: windows-latest
+            name: windows-x64
+            package: powershell -File packaging/windows/package.ps1
+            files: target/package/*.zip
+          - os: windows-11-arm
+            name: windows-arm64
             package: powershell -File packaging/windows/package.ps1
             files: target/package/*.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
       - name: Linux libraries
         if: runner.os == 'Linux'
@@ -56,7 +72,7 @@ jobs:
         run: ${{ matrix.package }}
       - uses: actions/upload-artifact@v7
         with:
-          name: sift-${{ runner.os }}
+          name: sift-${{ matrix.name }}
           path: ${{ matrix.files }}
       - name: Draft release
         if: startsWith(github.ref, 'refs/tags/v')
