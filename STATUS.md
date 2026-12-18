@@ -36,6 +36,18 @@
 
 Builds are read-only for now (`SIFT_READ_ONLY=1`).
 
+**First CI runs:** all three green on the first push. The `sift self-test` spot check matched 2000/2000 files on Ubuntu (ext4), macOS 26 (APFS, arm64) and Windows (NTFS). Windows on-disk sizes come out as whole 4 KB clusters. Packages: Linux 8 MB, macOS 4 MB, Windows 5 MB.
+
+**Step 5 (fast paths for each system), partly done:**
+- **btrfs/XFS:** FIEMAP shared vs exclusive (`sift space`, and "What would deleting free?" in the app). Checked with a reflink copy: 50 MB exclusive became 0 exclusive and 100 MB shared.
+- **Windows:** `GetCompressedFileSizeW` for compressed, sparse and cloud files, plus cluster rounding.
+- **macOS:** `/` means `/System/Volumes/Data`.
+- **Not done:**
+  - reading the NTFS file table directly, and the change journal;
+  - Windows hard links;
+  - APFS clones.
+- Old scans are pruned to 5 per folder.
+
 ## 18 Dec 2026: step 1, the core and the command
 
 **What was built:**
