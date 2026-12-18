@@ -4,6 +4,12 @@ See what fills your disk, and what can go. A faster, more truthful
 successor to GNOME's Disk Usage Analyzer (Baobab), for Linux, macOS and
 Windows, in Rust and gpui.
 
+![The rings: a home folder of 800 GB, coloured by folder](docs/screenshots/rings.png)
+
+**[Download the latest test build](https://github.com/allinitis/sift/releases/latest)**:
+Linux (x86-64, ARM), macOS (one app for Apple silicon and Intel), Windows
+(x64, ARM). See [For testers](#for-testers) below.
+
 - **Rings and treemap:** both zoom with animation. Colour them by folder,
   **age** (new is hot, old is cold), **kind** (video, AI models, code …) or
   **junk**.
@@ -22,6 +28,21 @@ Windows, in Rust and gpui.
   `gnubg BACKUP`), and identical files, found by content.
 - **Changes:** what grew since the last scan of the same folder.
 - **Nothing is deleted:** things go to the Trash, with Undo.
+- **Yours:** accent colour, background, chart palette and how much moves,
+  from the Look menu.
+
+| | |
+|---|---|
+| ![Junk in the rings: safe green, likely amber, review violet](docs/screenshots/junk-rings.png) | ![The treemap coloured by junk](docs/screenshots/junk-treemap.png) |
+| **Junk**, with how sure it is, in the rings… | …and in the treemap |
+| ![A video file picked in the rings, previewed beside it](docs/screenshots/video-preview.png) | ![The file browser in columns, with a video preview](docs/screenshots/columns.png) |
+| Click a file in a chart to **preview** it: video plays, with sound | The **browser**: grid, list or columns, split in two if you like |
+| ![The treemap by kind, with copied folders listed](docs/screenshots/copies-treemap.png) | ![The Look menu](docs/screenshots/look.png) |
+| **Kind** colours and **copies** of folders | The **Look** menu |
+
+![Scanning: a vortex of particles](docs/screenshots/scanning.png)
+*Scanning: a million items in 2.5 seconds; the faster it finds them, the
+thicker the stream.*
 
 ## Layout
 
@@ -71,15 +92,22 @@ Support/sift/scans`, Windows: `%LOCALAPPDATA%\sift\scans`).
 | `depth<3`, `junk`, `dupe` | |
 | `-in:.git` | any term negated |
 
-## For testers (macOS and Windows)
+## For testers
 
-1. Download your system's package from the latest build. Test builds are
-   read-only: they never move anything to the Trash.
-2. Open it:
-   - **macOS:** right-click sift → Open the first time. To let it see
-     everything, give it Full Disk Access (System Settings → Privacy &
-     Security).
-   - **Windows:** "More info → Run anyway".
+1. Download your system's file from the
+   [latest release](https://github.com/allinitis/sift/releases/latest).
+   Test builds are read-only: they never move anything to the Trash.
+   - **macOS:** `sift-macos-universal.dmg`. Open it, drag sift to
+     Applications, then right-click sift → Open the first time (it isn't
+     signed by Apple). To let it see everything, give it Full Disk Access
+     (System Settings → Privacy & Security).
+   - **Windows:** `sift-windows-x64.zip` (or `-arm64` on ARM laptops such
+     as Snapdragon ones). Unzip, run `sift-app.exe`; at the blue warning
+     choose "More info → Run anyway".
+   - **Linux:** `sift-linux-x86_64.tar.gz` (or `-aarch64`). Unpack, run
+     `./sift-app`, or `./install.sh` to add it to the app grid.
+2. For video and sound previews, have ffmpeg installed (`brew install
+   ffmpeg`, `winget install ffmpeg`, or your package manager).
 3. Run `sift self-test` on your home folder and send back the
    `sift-report-….txt` it writes. It contains folder names and sizes only.
 
