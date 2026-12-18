@@ -296,12 +296,59 @@ pub struct Finding {
     pub bytes: u64,
     /// For build output: days since anything else in the project changed.
     pub idle_days: Option<i64>,
+    /// For build output: a built app inside (an .apk, .ipa, installer…),
+    /// which may be the only copy of that version.
+    pub holds: Option<Built>,
+}
+
+/// A finished app found in build output.
+#[derive(Clone, Debug)]
+pub struct Built {
+    pub name: String,
+    /// A release build (or an installer), not a debug one.
+    pub release: bool,
+    /// How many such files there are.
+    pub count: usize,
+}
+
+/// Apps and installers: what a build is *for*. Rebuilding them later can
+/// fail (old toolchains, signing keys, dependencies gone), so they're never
+/// counted as safely disposable.
+const BUILT: &[&str] = &["apk", "aab", "ipa", "xcarchive", "msi", "msix", "appx", "dmg", "pkg", "appimage", "deb", "rpm", "snap", "flatpak"];
+
+fn built_in(t: &Tree, id: NodeId) -> Option<Built> {
+    let mut best: Option<Built> = None;
+    let mut count = 0;
+    for d in t.descendants(id) {
+        let n = t.node(d);
+        let Some(ext) = t.extension(d) else { continue };
+        let ext = ext.to_ascii_lowercase();
+        // .xcarchive is a folder; the rest are files.
+        // Real apps are big; tiny matches are something else (test snapshots…).
+        if !BUILT.contains(&ext.as_str()) || (n.is_dir() && ext != "xcarchive") || n.apparent < 100_000 && !n.is_dir() {
+            continue;
+        }
+        count += 1;
+        let name = t.name_lossy(d).into_owned();
+        let lower = name.to_lowercase();
+        let release = !lower.contains("debug") && (lower.contains("release") || !matches!(ext.as_str(), "apk"));
+        if best.as_ref().is_none_or(|b| release && !b.release) {
+            best = Some(Built { name, release, count: 0 });
+        }
+    }
+    best.map(|b| Built { count, ..b })
 }
 
 impl Finding {
     /// Safety, adjusted: build output of a project untouched for months
     /// is safe; of one being worked on today, only likely.
     pub fn safety(&self) -> Safety {
+        // A release build or installer may be the only copy of that version.
+        match &self.holds {
+            Some(b) if b.release => return Review,
+            Some(_) => return Likely.max(self.rule.safety),
+            None => {}
+        }
         match (self.rule.group, self.idle_days) {
             (Group::BuildOutput, Some(d)) if d >= 60 && self.rule.safety == Likely => Safe,
             _ => self.rule.safety,
@@ -320,6 +367,10 @@ impl Finding {
     }
 
     pub fn note(&self) -> Option<String> {
+        if let Some(b) = &self.holds {
+            let more = if b.count > 1 { format!(" and {} more built apps", b.count - 1) } else { String::new() };
+            return Some(format!("holds {}{more}: keep a copy if you need that version", b.name));
+        }
         let d = self.idle_days?;
         Some(match d {
             0 => "project changed today".into(),
@@ -521,6 +572,10 @@ pub fn find(t: &Tree, opts: &Options) -> Vec<Finding> {
                 bytes: t.node(id).size(),
                 idle_days: (rule.group == Group::BuildOutput && !matches!(rule.matcher, Home(_)))
                     .then(|| idle_days(t, id, opts.now))
+                    .flatten(),
+                // Package folders hold other people's code, never your builds.
+                holds: (rule.group == Group::BuildOutput && !matches!(rule.id, "node-modules" | "python-venv" | "python-cache"))
+                    .then(|| built_in(t, id))
                     .flatten(),
             }
         })

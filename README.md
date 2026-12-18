@@ -95,9 +95,25 @@ Support/sift/scans`, Windows: `%LOCALAPPDATA%\sift\scans`).
 
 ## Keys (app)
 
-`/` or Ctrl+F search · Esc / Backspace up · T rings → treemap → files ·
-1–4 colour modes · Home to the top · right-click a chart, or scroll down, to
-go up · Ctrl + / Ctrl − / Ctrl 0 label size.
+| | |
+|---|---|
+| `/`, Ctrl+F | search (again: select what's typed) |
+| Alt+← / Alt+→ (⌘[ ⌘] on macOS), mouse back/forward | back / forward |
+| Backspace, Alt+↑, right-click or scroll down on a chart | up a folder |
+| Home | the top |
+| Enter | open the selected folder, or the file in its app |
+| Delete | move the selected item to the Trash (asks first) |
+| Ctrl+C | copy the selected item's path |
+| Esc | close the preview, clear the search, or go up |
+| F5, Ctrl+R / Ctrl+O | rescan / scan a folder |
+| T | rings → treemap → files |
+| 1–4 | colour by folder, age, kind, junk |
+| Ctrl + / Ctrl − / Ctrl 0 | label size |
 
-In the file browser: arrows move, Enter opens, Space plays or stops sound,
-double-click opens with the system's app.
+In the file browser: arrows, Page Up/Down, Home/End move; Enter opens;
+Space plays or stops; double-click opens in the system's app. In the search
+box: Shift+arrows select, Ctrl+A all, Ctrl+←/→ by word, Ctrl+C/X/V.
+
+Clicking a file in the rings or treemap shows its preview beside the chart.
+Videos play in the preview, with their sound; click the picture to pause,
+the bar or a still to jump.

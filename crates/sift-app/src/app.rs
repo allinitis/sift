@@ -145,6 +145,8 @@ pub struct Sift {
     pending_hover: Option<PathBuf>,
     /// SIFT_VIEW's pick:PATH: selected in the browser.
     pending_pick: Option<PathBuf>,
+    /// SIFT_VIEW's play:SECONDS: the picked item starts playing there.
+    pending_play: Option<f64>,
     /// What deleting a node would really free (None while measuring).
     space: std::collections::HashMap<NodeId, Option<sift_core::space::Space>>,
     /// The pointer over the chart, in window coordinates.
@@ -160,6 +162,9 @@ pub struct Sift {
     /// The panel beside the file browser (folded away by default: the
     /// browser shows the same contents).
     panel_in_files: bool,
+    /// Folders to go back to, and forward to.
+    history: (Vec<NodeId>, Vec<NodeId>),
+    in_history: bool,
 }
 
 fn home() -> PathBuf {
@@ -224,6 +229,7 @@ impl Sift {
             pending_at: None,
             pending_hover: None,
             pending_pick: None,
+            pending_play: None,
             space: Default::default(),
             mouse: None,
             label_scale: 1.0,
@@ -231,6 +237,8 @@ impl Sift {
             files: files::Files::default(),
             tree_edits: 0,
             panel_in_files: false,
+            history: (Vec::new(), Vec::new()),
+            in_history: false,
         };
         // For screenshots and testing: SIFT_VIEW=treemap,age,junk,search:size>1G
         if let Ok(v) = std::env::var("SIFT_VIEW") {
@@ -241,6 +249,7 @@ impl Sift {
                     "files" => s.chart = Chart::Files,
                     "grid" => s.files.grid = true,
                     p if p.starts_with("pick:") => s.pending_pick = Some(PathBuf::from(&p[5..])),
+                    p if p.starts_with("play:") => s.pending_play = p[5..].parse().ok(),
                     "folders" => s.mode = Mode::Folders,
                     "age" => s.mode = Mode::Age,
                     "kind" => s.mode = Mode::Kind,
@@ -356,6 +365,7 @@ impl Sift {
         self.checked.clear();
         self.space.clear();
         self.files.reset();
+        self.history = (Vec::new(), Vec::new());
         self.stage = Stage::Ready;
         if self.tab == Tab::Search && self.search.text.is_empty() {
             self.tab = Tab::Browse;
@@ -373,6 +383,13 @@ impl Sift {
                     }
                 })
                 .ok();
+                cx.background_executor().timer(Duration::from_millis(2000)).await;
+                this.update(cx, |s, cx| {
+                    if let (Some(at), Some(id)) = (s.pending_play, s.selected) {
+                        s.start_play_for_test(id, at, cx);
+                    }
+                })
+                .ok();
             })
             .detach();
         }
@@ -384,7 +401,7 @@ impl Sift {
                     let b = s.chart_bounds.get();
                     let at = match s.chart {
                         Chart::Rings => s.segs.iter().find(|g| g.id == id).map(|g| {
-                            let geo = rings::Geo::new(b);
+                            let geo = rings::Geo::new(b, &s.segs);
                             let (r0, r1) = geo.radii(g.depth as f32);
                             let a = (g.a0 + g.a1) / 2.0 - std::f32::consts::FRAC_PI_2;
                             ((r0 + r1) / 2.0 * a.cos() + geo.cx, (r0 + r1) / 2.0 * a.sin() + geo.cy)
@@ -628,6 +645,13 @@ impl Sift {
         if to == self.at || to == sift_core::tree::NO_NODE {
             return;
         }
+        if !self.in_history {
+            self.history.0.push(self.at);
+            if self.history.0.len() > 200 {
+                self.history.0.remove(0);
+            }
+            self.history.1.clear();
+        }
         self.ensure_layouts();
         let full = map_area(self.chart_bounds.get());
         let from = self.at;
@@ -693,7 +717,7 @@ impl Sift {
     fn chart_hit(&self, pos: Point<Pixels>) -> Option<rings::Hit> {
         let (x, y) = (f32::from(pos.x), f32::from(pos.y));
         match self.chart {
-            Chart::Rings => rings::hit(&rings::Geo::new(self.chart_bounds.get()), &self.segs, x, y),
+            Chart::Rings => rings::hit(&rings::Geo::new(self.chart_bounds.get(), &self.segs), &self.segs, x, y),
             Chart::Treemap => treemap::hit(&self.cells, x, y).map(rings::Hit::Seg),
             Chart::Files => None,
         }
@@ -718,7 +742,7 @@ impl Sift {
     }
 
     fn on_chart_down(&mut self, ev: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if ev.button == MouseButton::Right || ev.button == MouseButton::Navigate(gpui::NavigationDirection::Back) {
+        if ev.button == MouseButton::Right {
             self.up(cx);
             return;
         }
@@ -913,6 +937,8 @@ impl Sift {
             return;
         }
         if ctrl && ks.key == "f" || (!self.searching && ks.key == "/") {
+            // Again, or with words already there: select them, to type over.
+            self.search.select_all();
             self.searching = true;
             cx.notify();
             return;
@@ -921,6 +947,13 @@ impl Sift {
             let paste = || cx.read_from_clipboard().and_then(|c| c.text());
             match self.search.key(ks, paste) {
                 Outcome::Edited => self.run_search(cx),
+                Outcome::Moved => {}
+                Outcome::Copy(text, cut) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if cut {
+                        self.run_search(cx);
+                    }
+                }
                 Outcome::Escape => {
                     if self.search.text.is_empty() {
                         self.searching = false;
@@ -934,7 +967,49 @@ impl Sift {
             cx.notify();
             return;
         }
+        let m = &ks.modifiers;
+        let mac = cfg!(target_os = "macos");
         match ks.key.as_str() {
+            // Back / forward / up, as in file managers and browsers.
+            "left" if m.alt && !mac || m.platform && mac => self.back(cx),
+            "[" if m.platform => self.back(cx),
+            "right" if m.alt && !mac || m.platform && mac => self.forward(cx),
+            "]" if m.platform => self.forward(cx),
+            "up" if m.alt || m.platform => self.up(cx),
+            "browserback" => self.back(cx),
+            "browserforward" => self.forward(cx),
+            "f5" => {
+                let root = self.tree().meta.root_path();
+                self.start_scan(root, cx);
+            }
+            "r" if ctrl => {
+                let root = self.tree().meta.root_path();
+                self.start_scan(root, cx);
+            }
+            "o" if ctrl => self.choose_folder(cx),
+            "c" if ctrl => {
+                let id = self.selected.unwrap_or(self.at);
+                let path = self.tree().path(id).display().to_string();
+                self.copy(path, "path", cx);
+            }
+            "delete" => {
+                if let Some(id) = self.selected {
+                    self.ask_trash(vec![id], cx);
+                }
+            }
+            "enter" => {
+                if let Some(id) = self.selected {
+                    if self.tree().node(id).is_dir() {
+                        self.go(id, cx);
+                    } else {
+                        cx.open_with_system(&self.tree().path(id));
+                    }
+                }
+            }
+            "escape" if self.shown_file().is_some() => {
+                self.selected = None;
+                cx.notify();
+            }
             "backspace" | "escape" => {
                 if ks.key == "escape" && self.found.is_some() {
                     self.clear_search(cx);
@@ -942,8 +1017,6 @@ impl Sift {
                     self.up(cx);
                 }
             }
-            "left" if ks.modifiers.alt => self.up(cx),
-            "up" if ks.modifiers.alt => self.up(cx),
             "t" => {
                 self.chart = match self.chart {
                     Chart::Rings => Chart::Treemap,
@@ -958,6 +1031,40 @@ impl Sift {
             }
             "home" => self.go(ROOT, cx),
             _ => {}
+        }
+    }
+
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions { files: false, directories: true, multiple: false, prompt: Some("Scan".into()) });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.into_iter().next()
+            {
+                this.update(cx, |s, cx| s.start_scan(p, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Back and forward through the folders visited, as in a browser.
+    fn back(&mut self, cx: &mut Context<Self>) {
+        while let Some(to) = self.history.0.pop() {
+            if self.tree.as_ref().is_some_and(|t| !t.node(to).has(flags::REMOVED)) {
+                self.history.1.push(self.at);
+                self.in_history = true;
+                self.go(to, cx);
+                self.in_history = false;
+                return;
+            }
+        }
+    }
+
+    fn forward(&mut self, cx: &mut Context<Self>) {
+        if let Some(to) = self.history.1.pop() {
+            self.history.0.push(self.at);
+            self.in_history = true;
+            self.go(to, cx);
+            self.in_history = false;
         }
     }
 
@@ -1123,6 +1230,15 @@ impl Render for Sift {
             .detach();
         }
 
+        if self.tree.is_some() && matches!(self.stage, Stage::Ready) {
+            let shown = self.shown_file();
+            if self.files.playing_id().is_some_and(|p| Some(p) != shown) {
+                self.stop_playing();
+            }
+            if let Some(id) = shown {
+                self.load_preview(id, cx);
+            }
+        }
         let deco = window.window_decorations();
         let body: AnyElement = match &self.stage {
             Stage::Welcome => self.render_welcome(cx).into_any_element(),
@@ -1143,6 +1259,8 @@ impl Render for Sift {
             .font_family(theme::FONT)
             .text_size(px(13.0))
             .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(|s, _, _, cx| s.back(cx)))
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), cx.listener(|s, _, _, cx| s.forward(cx)))
             .child(self.render_topbar(deco, window, cx))
             .child(div().flex_1().min_h(px(0.0)).child(body));
 
@@ -1208,7 +1326,7 @@ impl Sift {
                 })
         };
 
-        let (before, after) = self.search.split();
+        let (before, chosen, after) = self.search.parts();
         let searching = self.searching;
         let search_box = div()
             .id("search")
@@ -1246,7 +1364,10 @@ impl Sift {
                     })
                     .when(!self.search.text.is_empty() || searching, |d| {
                         d.child(before)
-                            .when(searching, |d| d.child(div().w(px(1.5)).h(px(16.0)).bg(theme::accent())))
+                            .when(searching && chosen.is_empty(), |d| d.child(div().w(px(1.5)).h(px(16.0)).bg(theme::accent())))
+                            .when(!chosen.is_empty(), |d| {
+                                d.child(div().bg(if searching { theme::accent_dim() } else { theme::hover() }).rounded(px(2.0)).child(chosen))
+                            })
                             .child(after)
                     }),
             )
@@ -1284,22 +1405,7 @@ impl Sift {
                     .gap(px(4.0))
                     .child(pill("scan-home", "Home", false).on_click(cx.listener(|s, _, _, cx| s.start_scan(home(), cx))))
                     .child(pill("scan-disk", "Whole disk", false).on_click(cx.listener(|s, _, _, cx| s.start_scan(disk_root(), cx))))
-                    .child(pill("scan-folder", "Folder…", false).on_click(cx.listener(|_, _, _, cx| {
-                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                            files: false,
-                            directories: true,
-                            multiple: false,
-                            prompt: Some("Scan".into()),
-                        });
-                        cx.spawn(async move |this, cx| {
-                            if let Ok(Ok(Some(paths))) = rx.await
-                                && let Some(p) = paths.into_iter().next()
-                            {
-                                this.update(cx, |s, cx| s.start_scan(p, cx)).ok();
-                            }
-                        })
-                        .detach();
-                    })))
+                    .child(pill("scan-folder", "Folder…", false).on_click(cx.listener(|s, _, _, cx| s.choose_folder(cx))))
                     .when(ready, |d| {
                         d.child(pill("rescan", "Rescan", false).on_click(cx.listener(|s, _, _, cx| {
                             let root = s.tree().meta.root_path();
@@ -1548,6 +1654,7 @@ impl Sift {
                     .child(self.render_info(cx))
                     .child(self.render_status()),
             )
+            .children(if self.chart != Chart::Files { self.shown_file().map(|id| self.render_preview(id, cx)) } else { None })
     }
 
     fn render_crumbs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1637,7 +1744,7 @@ impl Sift {
                     }
                 },
                 move |bounds, _, window, _| match chart {
-                    Chart::Rings => rings::paint(window, &rings::Geo::new(bounds), &segs, &colors, zoom_rings, t, hover),
+                    Chart::Rings => rings::paint(window, &rings::Geo::new(bounds, &segs), &segs, &colors, zoom_rings, t, hover),
                     Chart::Treemap => treemap::paint(window, rect_of(bounds), &cells, &colors, zoom_map, hover, neutral),
                     Chart::Files => {}
                 },
@@ -1653,7 +1760,7 @@ impl Sift {
         if !animating {
             match chart {
                 Chart::Rings => {
-                    let g = rings::Geo::new(b);
+                    let g = rings::Geo::new(b, &segs);
                     let k = self.label_scale;
                     for (i, x, y, w) in rings::label_spots(&g, &segs, k) {
                         let id = segs[i].id;
@@ -1757,7 +1864,6 @@ impl Sift {
             .on_mouse_move(cx.listener(Self::on_chart_move))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chart_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_chart_down))
-            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(Self::on_chart_down))
             .on_scroll_wheel(cx.listener(Self::on_chart_wheel))
             .on_hover(cx.listener(|s, h: &bool, _, cx| {
                 if !*h {
@@ -1897,6 +2003,7 @@ impl Sift {
                     .gap(px(2.0))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::safety(f.safety())).child(format!("{} · {}", f.rule.title, f.safety().name())))
                     .child(div().text_size(size_txt(11.0)).text_color(theme::muted()).child(f.rule.why))
+                    .children(f.note().map(|n| div().text_size(size_txt(11.0)).text_color(theme::safety(f.safety())).child(n)))
             }))
             .child(div().text_size(size_txt(10.5)).text_color(theme::faint()).child(if n.is_dir() && n.child_count > 0 {
                 "click to open  ·  scroll to zoom"

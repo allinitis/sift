@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::audio;
+use crate::video;
 use crate::media::{self, Media, Pic};
 use gpui::{img, ImageSource, ObjectFit, ScrollStrategy};
 use std::collections::{HashMap, VecDeque};
@@ -45,10 +46,33 @@ pub(super) enum Pv {
     Note(String),
 }
 
+pub(super) enum Play {
+    Sound(audio::Player),
+    Video(video::Video),
+}
+
 pub(super) struct Playing {
     id: NodeId,
-    player: audio::Player,
+    play: Play,
     duration: f64,
+    /// The video picture showing now.
+    frame: Option<Pic>,
+}
+
+impl Playing {
+    fn position(&self) -> f64 {
+        match &self.play {
+            Play::Sound(p) => p.position(),
+            Play::Video(v) => v.position(),
+        }
+    }
+
+    fn finished(&self) -> bool {
+        match &self.play {
+            Play::Sound(p) => p.finished(),
+            Play::Video(v) => v.finished(),
+        }
+    }
 }
 
 pub(super) struct Files {
@@ -131,6 +155,10 @@ impl Files {
         }
     }
 
+    pub fn playing_id(&self) -> Option<NodeId> {
+        self.playing.as_ref().map(|p| p.id)
+    }
+
     fn thumb(&self, id: NodeId) -> Option<&Pic> {
         match self.thumbs.get(&id) {
             Some(Thumb::Ready(p)) => Some(p),
@@ -206,6 +234,9 @@ impl Sift {
 
     /// Arrow keys, Enter and Space while the browser shows. True if used.
     pub(super) fn files_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        if ks.modifiers.alt || ks.modifiers.platform || ks.modifiers.control {
+            return false;
+        }
         let list = self.file_list();
         if list.is_empty() {
             return false;
@@ -219,6 +250,8 @@ impl Sift {
             "left" if self.files.grid => -1,
             "pagedown" => cols * 10,
             "pageup" => -cols * 10,
+            "home" => -(list.len() as isize),
+            "end" => list.len() as isize,
             "enter" => {
                 if let Some(i) = cur {
                     self.open_item(list[i], cx);
@@ -324,7 +357,23 @@ impl Sift {
 
     // ── preview ─────────────────────────────────────────────────────────
 
-    fn load_preview(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    /// The file whose preview is on screen: the browser's selection, or
+    /// a file picked in a chart (shown beside it).
+    pub(super) fn shown_file(&self) -> Option<NodeId> {
+        let t = self.tree.as_ref()?;
+        let s = self.selected?;
+        (!t.node(s).is_dir() && t.node(s).parent == self.at).then_some(s)
+    }
+
+    pub(super) fn stop_playing(&mut self) {
+        if let Some(p) = self.files.playing.take()
+            && let Some(f) = p.frame
+        {
+            self.files.graveyard.push((f, Instant::now()));
+        }
+    }
+
+    pub(super) fn load_preview(&mut self, id: NodeId, cx: &mut Context<Self>) {
         if self.files.preview.as_ref().is_some_and(|(p, _)| *p == id) {
             return;
         }
@@ -332,7 +381,7 @@ impl Sift {
             self.files.bury_preview(old);
         }
         if self.files.playing.as_ref().is_some_and(|p| p.id != id) {
-            self.files.playing = None;
+            self.stop_playing();
         }
         self.files.scrub = None;
         let t = self.tree.clone().unwrap();
@@ -412,37 +461,67 @@ impl Sift {
         .detach();
     }
 
-    /// Play or stop the sound of `id` (from `at` seconds, or the start).
+    pub(super) fn start_play_for_test(&mut self, id: NodeId, at: f64, cx: &mut Context<Self>) {
+        self.toggle_play(id, Some(at), cx);
+    }
+
+    /// Play or stop `id` (from `at` seconds, or the start): sound, or a
+    /// video with its sound.
     fn toggle_play(&mut self, id: NodeId, at: Option<f64>, cx: &mut Context<Self>) {
         let t = self.tree.clone().unwrap();
-        if !matches!(media_of(&t, id), Media::Audio | Media::Video) {
+        let m = media_of(&t, id);
+        if !matches!(m, Media::Audio | Media::Video) {
             return;
         }
         if self.files.playing.as_ref().is_some_and(|p| p.id == id) && at.is_none() {
-            self.files.playing = None;
+            self.stop_playing();
             cx.notify();
             return;
         }
-        let duration = match &self.files.preview {
-            Some((p, Pv::Audio { info, .. } | Pv::Video { info, .. })) if *p == id => info.duration,
-            _ => 0.0,
+        let (duration, size, sound) = match &self.files.preview {
+            Some((p, Pv::Audio { info, .. })) if *p == id => (info.duration, None, true),
+            Some((p, Pv::Video { info, poster, .. })) if *p == id => {
+                // The poster is turned the way the video plays; its shape wins.
+                let (pw, ph) = poster
+                    .as_ref()
+                    .map(|p| p.size(0))
+                    .map(|s| (s.width.0 as f32, s.height.0 as f32))
+                    .unwrap_or((info.width.max(16) as f32, info.height.max(9) as f32));
+                let w = (PREVIEW_W - 32.0) * 2.0;
+                (info.duration, Some((w as u32, (w * ph / pw.max(1.0)) as u32)), info.audio.is_some())
+            }
+            _ => (0.0, None, m == Media::Audio),
         };
-        self.files.playing = None;
-        match audio::Player::start(&t.path(id), at.unwrap_or(0.0)) {
-            Ok(player) => {
-                self.files.playing = Some(Playing { id, player, duration });
-                // Keep the playhead moving.
+        self.stop_playing();
+        let path = t.path(id);
+        let from = at.unwrap_or(0.0);
+        let started = match (m, size) {
+            (Media::Video, Some((w, h))) => video::Video::start(&path, from, w, h, 30.0, sound).map(Play::Video),
+            (Media::Video, None) => return, // still loading
+            _ => audio::Player::start(&path, from).map(Play::Sound),
+        };
+        match started {
+            Ok(play) => {
+                let video = matches!(play, Play::Video(_));
+                self.files.playing = Some(Playing { id, play, duration, frame: None });
+                // Keep the playhead (and the picture) moving.
                 cx.spawn(async move |this, cx| {
                     loop {
-                        cx.background_executor().timer(Duration::from_millis(40)).await;
+                        cx.background_executor().timer(Duration::from_millis(if video { 12 } else { 40 })).await;
                         let go_on = this
                             .update(cx, |s, cx| {
-                                let Some(p) = &s.files.playing else { return false };
+                                let Some(p) = &mut s.files.playing else { return false };
                                 if p.id != id {
                                     return false;
                                 }
-                                if p.player.finished() {
-                                    s.files.playing = None;
+                                if let Play::Video(v) = &mut p.play
+                                    && let Some(f) = v.frame()
+                                    && let Some(old) = p.frame.replace(f)
+                                {
+                                    s.files.graveyard.push((old, Instant::now()));
+                                }
+                                if p.finished() {
+                                    s.stop_playing();
                                 }
                                 cx.notify();
                                 s.files.playing.is_some()
@@ -466,13 +545,7 @@ impl Sift {
 
     pub(super) fn render_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bury(window);
-        // A selection made anywhere (the panel, search) gets its preview.
-        if let Some(id) = self.selected
-            && !self.tree().node(id).is_dir()
-            && self.files.preview.as_ref().is_none_or(|(p, _)| *p != id)
-        {
-            self.load_preview(id, cx);
-        }
+
         let list = self.file_list();
         let n = list.len();
         let has_preview = self.selected.is_some_and(|s| self.tree().node(s).parent == self.at);
@@ -740,7 +813,7 @@ impl Sift {
             .into_any_element()
     }
 
-    fn render_preview(&mut self, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_preview(&mut self, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
         let t = self.tree.clone().unwrap();
         let n = t.node(id);
         let path = t.path(id);
@@ -836,7 +909,17 @@ impl Sift {
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).line_clamp(3).child(t.name_lossy(id).into_owned() + if n.is_dir() { "/" } else { "" }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.0))
+                            .child(div().flex_1().min_w(px(0.0)).text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).line_clamp(3).child(t.name_lossy(id).into_owned() + if n.is_dir() { "/" } else { "" }))
+                            .child(mini("pv-close", "✕").on_click(cx.listener(|s, _, _, cx| {
+                                s.selected = None;
+                                cx.notify();
+                            }))),
+                    )
                     .child(div().text_size(px(11.0)).text_color(theme::faint()).line_clamp(2).child(path.parent().map(|p| p.display().to_string()).unwrap_or_default())),
             )
             .child(media)
@@ -859,6 +942,7 @@ impl Sift {
                     .gap(px(2.0))
                     .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::safety(f.safety())).child(format!("{} · {}", f.rule.title, f.safety().name())))
                     .child(div().text_size(px(11.0)).text_color(theme::muted()).child(f.rule.why))
+                    .children(f.note().map(|n| div().text_size(px(11.0)).text_color(theme::safety(f.safety())).child(n)))
             }))
             .child(
                 div()
@@ -940,7 +1024,7 @@ impl Sift {
 
     fn play_row(&self, id: NodeId, info: &media::Info, cx: &mut Context<Self>) -> Div {
         let playing = self.files.playing.as_ref().filter(|p| p.id == id);
-        let pos = playing.map(|p| p.player.position()).unwrap_or(0.0);
+        let pos = playing.map(|p| p.position()).unwrap_or(0.0);
         div()
             .flex()
             .items_center()
@@ -951,7 +1035,7 @@ impl Sift {
 
     fn render_audio(&self, id: NodeId, info: &media::Info, peaks: &[f32], wide: f32, cx: &mut Context<Self>) -> AnyElement {
         let playing = self.files.playing.as_ref().filter(|p| p.id == id);
-        let frac = playing.map(|p| (p.player.position() / p.duration.max(1e-3)) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
+        let frac = playing.map(|p| (p.position() / p.duration.max(1e-3)) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
         let peaks: Rc<Vec<f32>> = Rc::new(peaks.to_vec());
         let dur = info.duration;
         let wave_at = self.files.wave.clone();
@@ -1019,17 +1103,60 @@ impl Sift {
         let hgt = (wide * aspect).min(380.0);
         // While its sound plays, the stills follow along.
         let playing = self.files.playing.as_ref().filter(|p| p.id == id);
-        let follow = playing.map(|p| ((p.player.position() / info.duration.max(1e-3)) * strip.len() as f64) as usize);
-        let shown = self.files.scrub.or(follow).and_then(|i| strip.get(i.min(strip.len().saturating_sub(1))).cloned().flatten()).or_else(|| poster.clone());
+        let frac = playing.map(|p| (p.position() / info.duration.max(1e-3)) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
+        let follow = playing.map(|_| (frac as f64 * strip.len() as f64) as usize);
+        let still = self.files.scrub.or(follow).and_then(|i| strip.get(i.min(strip.len().saturating_sub(1))).cloned().flatten());
+        // Playing: its own picture; hovering the strip: that still.
+        let frame = playing.and_then(|p| p.frame.clone());
+        let shown = if self.files.scrub.is_some() { still.or(frame) } else { frame.or(still) }.or_else(|| poster.clone());
+        let seek_at = self.files.wave.clone();
+        let dur = info.duration;
+        let seek = div()
+            .id("seek")
+            .w(px(wide))
+            .h(px(12.0))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .child(
+                canvas(
+                    move |b, _, _| seek_at.set(b),
+                    move |b, _, window, _| {
+                        let w = f32::from(b.size.width);
+                        let y = b.origin.y + px(4.0);
+                        window.paint_quad(gpui::fill(Bounds::new(gpui::point(b.origin.x, y), gpui::size(px(w), px(4.0))), theme::raised()).corner_radii(px(2.0)));
+                        window.paint_quad(gpui::fill(Bounds::new(gpui::point(b.origin.x, y), gpui::size(px(w * frac), px(4.0))), theme::accent()).corner_radii(px(2.0)));
+                        if frac > 0.0 {
+                            window.paint_quad(
+                                gpui::fill(Bounds::new(gpui::point(b.origin.x + px(w * frac - 5.0), b.origin.y + px(1.0)), gpui::size(px(10.0), px(10.0))), theme::text())
+                                    .corner_radii(px(5.0)),
+                            );
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, ev: &MouseDownEvent, _, cx| {
+                let b = s.files.wave.get();
+                let f = (f32::from(ev.position.x - b.origin.x) / f32::from(b.size.width).max(1.0)).clamp(0.0, 1.0) as f64;
+                s.toggle_play(id, Some(f * dur), cx);
+            }));
         let tile_w = wide / STRIP as f32;
         div()
             .flex()
             .flex_col()
             .gap(px(6.0))
-            .child(match shown {
-                Some(p) => img(ImageSource::Render(p)).w(px(wide)).h(px(hgt)).rounded(px(6.0)).object_fit(ObjectFit::Contain).into_any_element(),
-                None => div().w(px(wide)).h(px(hgt)).rounded(px(6.0)).bg(theme::bg()).into_any_element(),
-            })
+            .child(
+                div()
+                    .id("video-picture")
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |s, _, _, cx| s.toggle_play(id, None, cx)))
+                    .child(match shown {
+                        Some(p) => img(ImageSource::Render(p)).w(px(wide)).h(px(hgt)).rounded(px(6.0)).object_fit(ObjectFit::Contain).into_any_element(),
+                        None => div().w(px(wide)).h(px(hgt)).rounded(px(6.0)).bg(theme::bg()).into_any_element(),
+                    }),
+            )
+            .child(seek)
             .child(
                 div()
                     .id("strip")

@@ -12,6 +12,7 @@ mod media;
 mod rings;
 mod theme;
 mod treemap;
+mod video;
 
 use gpui::{
     px, size, App, AppContext as _, Application, Bounds, TitlebarOptions, WindowBounds, WindowDecorations,

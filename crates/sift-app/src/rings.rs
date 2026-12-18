@@ -72,11 +72,14 @@ pub struct Geo {
 }
 
 impl Geo {
-    pub fn new(b: Bounds<Pixels>) -> Geo {
+    /// Rings as thick as the levels there are to show allow: a shallow
+    /// folder fills the space too (never fewer than three rings' worth).
+    pub fn new(b: Bounds<Pixels>, segs: &[Seg]) -> Geo {
         let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
         let r = (w.min(h) / 2.0 - 14.0).max(40.0);
         let hole = r * 0.2;
-        Geo { cx: f32::from(b.origin.x) + w / 2.0, cy: f32::from(b.origin.y) + h / 2.0, hole, ring: (r - hole) / RINGS as f32 }
+        let levels = segs.iter().map(|s| s.depth as usize).max().unwrap_or(RINGS).clamp(3, RINGS);
+        Geo { cx: f32::from(b.origin.x) + w / 2.0, cy: f32::from(b.origin.y) + h / 2.0, hole, ring: (r - hole) / levels as f32 }
     }
 
     pub fn radii(&self, depth_pos: f32) -> (f32, f32) {
