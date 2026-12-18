@@ -2,6 +2,50 @@
 
 *Pick up from **NEXT.md** (machine-only, not in git). This file is the detailed history.*
 
+## 18 Dec 2026 (night): browser, polish, first public release
+
+**Released:** the repo is public, and v0.1.0 is out:
+- universal macOS dmg (Apple silicon and Intel joined with lipo);
+- Windows x64 and ARM64;
+- Linux x86_64 and aarch64.
+
+Test builds are read-only (`SIFT_READ_ONLY`). Screenshots are in `docs/screenshots/`.
+
+**Since the evening entry, in commit order:**
+- **Labels and hover card:**
+  - readable labels;
+  - a hover card with what fills a folder;
+  - wheel zoom on the charts.
+- **File browser:**
+  - list and grid of thumbnails, straight from the scan;
+  - previews: photos, video stills, a sound waveform, text.
+- **Video and keys:**
+  - video plays in the preview: ffmpeg pictures, paced by the sound's clock (`video.rs`);
+  - playback stops when its item leaves the screen;
+  - files picked in a chart preview beside it;
+  - back/forward history and the usual keys;
+  - a search box with a real selection (`field.rs`).
+- **Junk:** build output holding a built app (.apk, .ipa, installers) is never "safe".
+- **Finder-style browser:**
+  - Grid (zoomable), List, Columns;
+  - two panes side by side;
+  - an info panel that folds away.
+- **Polish:**
+  - the scanning screen is a particle vortex (`loader.rs`);
+  - eased scrolling that stretches at the ends (`smooth.rs`);
+  - slide and fade transitions (`anim::enter`).
+- **Look menu:** accent, background, chart palette, motion, saved in `~/.config/sift/look`.
+- **Multi-select:** with totals, bulk Trash and copying paths.
+- **CI:** five builds; a `v*` tag makes a draft release.
+
+**Lesson:** inside the animated wrappers, size boxes with flex (`flex_1().min_h(0)`), not percentages. A `size_full()` child of a stretched box came out 0 px wide.
+
+**Next:**
+- testers' feedback;
+- dragging files between panes (needs moving nodes in the tree);
+- enabling Trash in releases;
+- signing.
+
 ## 18 Dec 2026 (evening): the app, junk, copies, search, builds
 
 **Core additions** (`sift-core`):
