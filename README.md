@@ -116,8 +116,18 @@ shows two panes side by side, each with its own folder and view; **Info**
 opens or closes the preview panel. Arrows, Page Up/Down, Home/End move
 (in Columns → goes into a folder and ← comes back out); Enter opens;
 Space plays or stops; double-click opens in the system's app.
-Ctrl/⌘ 1, 2, 3: Grid, List, Columns. Ctrl/⌘ I: info panel. Ctrl/⌘ +/−:
-grid size. F3: split. Tab: the other pane. In the search
+Ctrl/⌘ 1, 2, 3: Grid, List, Columns. Ctrl/⌘ I: info panel. Ctrl/⌘ +/−
+or Ctrl/⌘ + scroll: grid size. F3: split. Tab: the other pane.
+
+Several at once: Ctrl/⌘-click adds or takes away, Shift-click or
+Shift+arrows take a range, Ctrl/⌘ A takes everything in the folder. The
+info panel then shows what they add up to and what they're made of;
+Delete moves them all to the Trash, Ctrl/⌘ C copies their paths, Esc
+clears.
+
+**Look** (top right) picks the accent colour, the background, the chart's
+colours by folder (Vivid, Pastel, Neon, one colour from the accent, Sunset)
+and how much moves (Lively, Calm, Still). It's remembered. In the search
 box: Shift+arrows select, Ctrl+A all, Ctrl+←/→ by word, Ctrl+C/X/V.
 
 Clicking a file in the rings or treemap shows its preview beside the chart.

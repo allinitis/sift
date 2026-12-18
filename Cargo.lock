@@ -5420,6 +5420,7 @@ name = "sift-app"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "dirs 6.0.0",
  "gpui",
  "image",
  "sift-core",

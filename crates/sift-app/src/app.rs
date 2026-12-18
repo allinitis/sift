@@ -13,7 +13,7 @@ use crate::treemap::{self, Rect, Xform};
 use gpui::{
     canvas, div, hsla, prelude::*, px, AnyElement, Bounds, ClipboardItem, Context, CursorStyle, Decorations,
     FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, PathPromptOptions,
-    Pixels, Point, ResizeEdge, SharedString, Size, Stateful, Div, UniformListScrollHandle, Window, uniform_list,
+    Pixels, Point, ResizeEdge, SharedString, Size, Stateful, Div, Window, uniform_list,
 };
 use sift_core::diff::{self, Change};
 use sift_core::dupes::{self, FolderMatch};
@@ -23,7 +23,7 @@ use sift_core::kinds::{self, Category};
 use sift_core::query::{self, Query};
 use sift_core::tree::{flags, Removed};
 use sift_core::{scan, store, Kind, NodeId, Progress, ScanMeta, ScanOptions, Tree, ROOT};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -136,7 +136,7 @@ pub struct Sift {
     checked: HashSet<NodeId>,
     confirm: Option<Confirm>,
     toast: Option<Toast>,
-    scroll: UniformListScrollHandle,
+    scroll: crate::smooth::Scroller,
     recent: Vec<(PathBuf, ScanMeta)>,
     error: Option<String>,
     /// SIFT_VIEW's at:PATH, applied once a tree is loaded.
@@ -148,6 +148,12 @@ pub struct Sift {
     /// SIFT_VIEW's play:SECONDS: the picked item starts playing there.
     pending_play: Option<f64>,
     pending_split: bool,
+    /// A new tree: the chart opens with a flourish when it's next drawn.
+    intro: bool,
+    /// The look menu is open.
+    look_open: bool,
+    pending_marks: Vec<PathBuf>,
+    swarm: Rc<RefCell<crate::loader::Swarm>>,
     /// What deleting a node would really free (None while measuring).
     space: std::collections::HashMap<NodeId, Option<sift_core::space::Space>>,
     /// The pointer over the chart, in window coordinates.
@@ -224,7 +230,7 @@ impl Sift {
             checked: HashSet::new(),
             confirm: None,
             toast: None,
-            scroll: UniformListScrollHandle::new(),
+            scroll: crate::smooth::Scroller::new(),
             recent: store::list().unwrap_or_default(),
             error: None,
             pending_at: None,
@@ -232,6 +238,10 @@ impl Sift {
             pending_pick: None,
             pending_play: None,
             pending_split: false,
+            intro: false,
+            look_open: false,
+            pending_marks: Vec::new(),
+            swarm: Rc::new(RefCell::new(crate::loader::Swarm::default())),
             space: Default::default(),
             mouse: None,
             label_scale: 1.0,
@@ -252,6 +262,8 @@ impl Sift {
                     "grid" => s.files.panes[0].layout = files::Layout::Grid,
                     "columns" => s.files.panes[0].layout = files::Layout::Columns,
                     "split" => s.pending_split = true,
+                    "look" => s.look_open = true,
+                    p if p.starts_with("mark:") => s.pending_marks.push(PathBuf::from(&p[5..])),
                     "noinfo" => s.files.info = false,
                     p if p.starts_with("tile:") => s.files.tile = p[5..].parse::<f32>().unwrap_or(156.0).clamp(files::TILE_MIN, files::TILE_MAX),
                     p if p.starts_with("pick:") => s.pending_pick = Some(PathBuf::from(&p[5..])),
@@ -289,6 +301,7 @@ impl Sift {
 
     fn start_scan(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         let progress = Arc::new(Progress::default());
+        self.swarm.borrow_mut().reset();
         self.stage = Stage::Scanning { root: root.clone(), progress: progress.clone(), started: Instant::now() };
         self.error = None;
         cx.notify();
@@ -299,6 +312,10 @@ impl Sift {
                 .background_executor()
                 .spawn(async move { scan(&r, &ScanOptions::default(), &p) })
                 .await;
+            // SIFT_HOLD=seconds: stay on the scanning screen, for looking at it.
+            if let Some(hold) = std::env::var("SIFT_HOLD").ok().and_then(|v| v.parse::<u64>().ok()) {
+                cx.background_executor().timer(Duration::from_secs(hold)).await;
+            }
             this.update(cx, |s, cx| {
                 if progress.cancel.load(Relaxed) {
                     s.stage = if s.tree.is_some() { Stage::Ready } else { Stage::Welcome };
@@ -361,6 +378,7 @@ impl Sift {
         self.tree = Some(tree);
         self.scan_file = file;
         self.version += 1;
+        self.intro = true;
         self.at = ROOT;
         self.hover = None;
         self.selected = None;
@@ -393,6 +411,11 @@ impl Sift {
                 this.update(cx, |s, cx| {
                     if let Some(id) = s.tree.as_ref().and_then(|t| t.find(&p)) {
                         s.pick(0, id, cx);
+                    }
+                    for m in std::mem::take(&mut s.pending_marks) {
+                        if let Some(id) = s.tree.as_ref().and_then(|t| t.find(&m)) {
+                            s.files.panes[0].marked.insert(id);
+                        }
                     }
                 })
                 .ok();
@@ -614,7 +637,7 @@ impl Sift {
                 if s.search_gen == sgen {
                     s.found = Some(found);
                     s.hi = hi.map(Rc::new);
-                    s.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    s.scroll.to_top();
                     cx.notify();
                 }
             })
@@ -701,7 +724,7 @@ impl Sift {
         self.zoom = zoom;
         self.hover = None;
         if self.tab == Tab::Browse {
-            self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            self.scroll.to_top();
         }
         cx.notify();
     }
@@ -927,6 +950,11 @@ impl Sift {
 
     fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        if self.look_open && ks.key == "escape" {
+            self.look_open = false;
+            cx.notify();
+            return;
+        }
         if self.confirm.is_some() {
             match ks.key.as_str() {
                 "escape" => self.confirm = None,
@@ -1317,7 +1345,7 @@ impl Render for Sift {
                 .border_color(theme::line());
         }
 
-        root.children(self.render_confirm(cx)).children(self.render_toast(cx))
+        root.children(self.render_look(cx)).children(self.render_confirm(cx)).children(self.render_toast(cx))
     }
 }
 
@@ -1459,6 +1487,15 @@ impl Sift {
                     ))
                 })))
             });
+        bar = bar.child(
+            mini("look", "◐  Look")
+                .ml(px(6.0))
+                .when(self.look_open, |d| d.bg(theme::raised()).text_color(theme::text()))
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.look_open = !s.look_open;
+                    cx.notify();
+                })),
+        );
         if client {
             let max = window.is_maximized();
             bar = bar.child(
@@ -1565,65 +1602,68 @@ impl Sift {
     }
 
     fn render_busy(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, sub, progress) = match &self.stage {
-            Stage::Scanning { root, progress, started } => {
-                let e = progress.entries.load(Relaxed);
-                let secs = started.elapsed().as_secs_f32();
-                (
-                    format!("Scanning {}", root.display()),
-                    format!(
-                        "{} items · {} · {:.1} s",
-                        count(e),
-                        bytes(progress.bytes.load(Relaxed)),
-                        secs
-                    ),
-                    Some(progress.clone()),
-                )
-            }
-            Stage::Loading(p) => ("Opening scan".into(), p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(), None),
-            _ => (String::new(), String::new(), None),
+        let (title, progress) = match &self.stage {
+            Stage::Scanning { root, progress, .. } => (format!("Scanning {}", root.display()), Some(progress.clone())),
+            Stage::Loading(p) => (format!("Opening {}", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()), None),
+            _ => (String::new(), None),
         };
-        let t0 = Instant::now();
-        let _ = t0;
+        let (items, size, secs) = match &self.stage {
+            Stage::Scanning { progress, started, .. } => {
+                (progress.entries.load(Relaxed), progress.bytes.load(Relaxed), started.elapsed().as_secs_f32())
+            }
+            _ => (0, 0, 0.0),
+        };
+        let rate = self.swarm.borrow().rate;
+        let swarm = self.swarm.clone();
+        let stat = |big: String, small: &'static str| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .min_w(px(120.0))
+                .child(div().text_size(px(26.0)).font_weight(FontWeight::SEMIBOLD).child(big))
+                .child(div().text_size(px(11.0)).text_color(theme::faint()).child(small))
+        };
         div()
             .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(18.0))
+            .relative()
+            .overflow_hidden()
+            .bg(theme::bg())
             .child(
-                canvas(|_, _, _| {}, move |b, _, window, _| {
-                    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f32();
-                    let (cx0, cy0) = (f32::from(b.origin.x) + f32::from(b.size.width) / 2.0, f32::from(b.origin.y) + f32::from(b.size.height) / 2.0);
-                    for i in 0..5 {
-                        let r = 26.0 + i as f32 * 15.0;
-                        let speed = 0.6 + i as f32 * 0.25;
-                        let start = (t * speed * if i % 2 == 0 { 1.0 } else { -1.0 }).rem_euclid(std::f32::consts::TAU);
-                        let span = 1.2 + 0.8 * ((t * 0.7 + i as f32).sin() * 0.5 + 0.5);
-                        let hue = (262.0 - i as f32 * 22.0) / 360.0;
-                        let mut p = gpui::PathBuilder::stroke(px(7.0));
-                        let steps = 40;
-                        for j in 0..=steps {
-                            let a = start + span * j as f32 / steps as f32;
-                            let pt = gpui::point(px(cx0 + r * a.cos()), px(cy0 + r * a.sin()));
-                            if j == 0 { p.move_to(pt) } else { p.line_to(pt) }
-                        }
-                        if let Ok(path) = p.build() {
-                            window.paint_path(path, hsla(hue, 0.75, 0.62, 0.85));
-                        }
-                    }
-                })
-                .size(px(220.0)),
+                canvas(|_, _, _| {}, move |b, _, window, _| swarm.borrow_mut().paint(b, items, size, window))
+                    .absolute()
+                    .size_full(),
             )
-            .child(div().text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).child(title))
-            .child(div().text_color(theme::muted()).child(sub))
-            .children(progress.map(|p| {
-                button("cancel-scan", "Stop").on_click(cx.listener(move |_, _, _, cx| {
-                    p.cancel.store(true, Relaxed);
-                    cx.notify();
-                }))
-            }))
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .h(px(250.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(14.0))
+                    .child(div().text_size(px(15.0)).text_color(theme::muted()).max_w(px(700.0)).truncate().child(title))
+                    .when(progress.is_some(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(px(28.0))
+                                .child(stat(count(items), "items"))
+                                .child(stat(bytes(size), "found"))
+                                .child(stat(format!("{}/s", count(rate.max(0.0) as u64)), "items a second"))
+                                .child(stat(format!("{secs:.1} s"), "so far")),
+                        )
+                    })
+                    .children(progress.map(|p| {
+                        button("cancel-scan", "Stop").on_click(cx.listener(move |_, _, _, cx| {
+                            p.cancel.store(true, Relaxed);
+                            cx.notify();
+                        }))
+                    })),
+            )
     }
 
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1659,10 +1699,15 @@ impl Sift {
                     .flex()
                     .flex_col()
                     .child(self.render_crumbs(cx))
-                    .child(if self.chart == Chart::Files {
-                        self.render_files(window, cx).into_any_element()
-                    } else {
-                        self.render_chart(window, cx).into_any_element()
+                    .child({
+                        let view = if self.chart == Chart::Files {
+                            self.render_files(window, cx).into_any_element()
+                        } else {
+                            self.render_chart(window, cx).into_any_element()
+                        };
+                        // Switching chart: the new one rises into place.
+                        let key = SharedString::from(format!("chart-anim-{:?}", self.chart));
+                        crate::anim::enter(div().flex_1().min_h(px(0.0)).flex().flex_col().child(view), key, 0.0, 16.0)
                     })
                     .child(self.render_info(cx))
                     .child(self.render_status()),
@@ -1729,6 +1774,17 @@ impl Sift {
     fn render_chart(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_cell = self.chart_bounds.clone();
         let chart = self.chart;
+        if self.intro && self.chart_bounds.get().size.width > px(0.0) {
+            // The rings fan open from twelve o'clock; the map grows from the middle.
+            self.intro = false;
+            let full = map_area(self.chart_bounds.get());
+            let small = Rect { x: full.x + full.w * 0.1, y: full.y + full.h * 0.1, w: full.w * 0.8, h: full.h * 0.8 };
+            self.zoom = Some(Zoom {
+                tween: Tween::new(1000),
+                rings: rings::View { a: 0.0, b: 0.04, shift: 0.0001 },
+                map: Xform::onto(full, small),
+            });
+        }
         let hover = self.hover.or(self.selected);
         let (t, zoom_rings, zoom_map) = match &self.zoom {
             Some(z) => {
@@ -2220,7 +2276,7 @@ impl Sift {
         let tab = |s: &Self, id: &'static str, label: String, which: Tab| {
             pill(id, label, s.tab == which).on_click(cx.listener(move |s, _, _, cx| {
                 s.tab = which;
-                s.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                s.scroll.to_top();
                 cx.notify();
             }))
         };
@@ -2266,8 +2322,21 @@ impl Sift {
                 range.filter_map(|i| rows.get(i).copied().map(|r| s.render_row(i, r, row_h, cx))).collect::<Vec<_>>()
             }),
         )
-        .track_scroll(self.scroll.clone())
-        .flex_1();
+        .track_scroll(self.scroll.handle.clone())
+        .flex_1()
+        .min_h(px(0.0))
+        .relative()
+        .top(px(self.scroll.stretch()));
+        let tab_key = SharedString::from(format!("panel-{:?}", self.tab));
+        let list = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .relative()
+            .overflow_hidden()
+            .child(self.scroll.catcher(cx.entity_id()))
+            .flex()
+            .flex_col()
+            .child(crate::anim::enter(div().flex_1().min_h(px(0.0)).flex().flex_col().child(list), tab_key, 0.0, 14.0));
 
         div()
             .flex_none()
@@ -2731,6 +2800,120 @@ impl Sift {
                 .child(div().text_color(theme::faint()).text_size(px(12.0)).truncate().child(text))
                 .into_any_element(),
         }
+    }
+
+    /// The look menu: accent, background, chart colours, motion.
+    fn render_look(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.look_open {
+            return None;
+        }
+        let look = theme::look();
+        let this = cx.entity().downgrade();
+        let set = move |f: fn(&mut theme::Look, u8), v: u8| {
+            let this = this.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut gpui::App| {
+                let mut l = theme::look();
+                f(&mut l, v);
+                theme::set_look(l);
+                this.update(cx, |s, cx| {
+                    s.intro = l.motion < 2; // show it off
+                    cx.notify();
+                })
+                .ok();
+            }
+        };
+        let heading = |t: &'static str| div().text_size(px(11.0)).text_color(theme::faint()).mt(px(6.0)).child(t);
+        let ring = |on: bool| if on { theme::text() } else { hsla(0.0, 0.0, 0.0, 0.0) };
+
+        let accents = div().flex().gap(px(8.0)).children(theme::ACCENTS.iter().enumerate().map(|(i, &(name, h, sat, l))| {
+            let on = look.accent == i as u8;
+            div()
+                .id(SharedString::from(format!("accent-{name}")))
+                .size(px(26.0))
+                .rounded(px(13.0))
+                .border_2()
+                .border_color(ring(on))
+                .p(px(3.0))
+                .cursor_pointer()
+                .child(div().size_full().rounded(px(10.0)).bg(hsla(h / 360.0, sat, l, 1.0)))
+                .on_click(set(|l, v| l.accent = v, i as u8))
+        }));
+        let bases = div().flex().gap(px(6.0)).children(theme::BASES.iter().enumerate().map(|(i, &(name, h, ss, dl))| {
+            let on = look.base == i as u8;
+            div()
+                .id(SharedString::from(format!("base-{name}")))
+                .w(px(62.0))
+                .h(px(44.0))
+                .rounded(px(8.0))
+                .border_2()
+                .border_color(if on { theme::accent() } else { theme::line() })
+                .bg(hsla(h / 360.0, (0.18 * ss).min(1.0), (0.075 + dl).max(0.0), 1.0))
+                .cursor_pointer()
+                .flex()
+                .items_end()
+                .p(px(5.0))
+                .text_size(px(10.0))
+                .text_color(theme::muted())
+                .child(name)
+                .on_click(set(|l, v| l.base = v, i as u8))
+        }));
+        let palettes = div().flex().flex_col().gap(px(5.0)).children(theme::PALETTES.iter().enumerate().map(|(i, &name)| {
+            let on = look.palette == i as u8;
+            let mut cur = look;
+            cur.palette = i as u8;
+            // A strip of the palette's colours, drawn with it set.
+            let strip: Vec<Hsla> = (0..18).map(|k| crate::colors::folder_color_in(cur, k as f32 / 18.0, 1.0, false)).collect();
+            div()
+                .id(SharedString::from(format!("palette-{name}")))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .p(px(4.0))
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .when(on, |d| d.bg(theme::raised()))
+                .hover(|d| d.bg(theme::hover()))
+                .child(div().flex().h(px(14.0)).w(px(180.0)).rounded(px(4.0)).overflow_hidden().children(strip.into_iter().map(|c| div().flex_1().h_full().bg(c))))
+                .child(div().text_size(px(12.0)).when(on, |d| d.text_color(theme::accent())).child(name))
+                .on_click(set(|l, v| l.palette = v, i as u8))
+        }));
+        let motions = div().flex().gap(px(4.0)).children(theme::MOTIONS.iter().enumerate().map(|(i, &name)| {
+            pill(SharedString::from(format!("motion-{name}")), name, look.motion == i as u8).on_click(set(|l, v| l.motion = v, i as u8))
+        }));
+        let card = div()
+            .id("look-card")
+            .w(px(300.0))
+            .p(px(16.0))
+            .rounded(px(14.0))
+            .bg(theme::panel())
+            .border_1()
+            .border_color(theme::line())
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child("Look"))
+            .child(heading("ACCENT"))
+            .child(accents)
+            .child(heading("BACKGROUND"))
+            .child(bases)
+            .child(heading("CHART COLOURS (BY FOLDER)"))
+            .child(palettes)
+            .child(heading("MOTION"))
+            .child(motions);
+        Some(
+            div()
+                .id("look-backdrop")
+                .absolute()
+                .size_full()
+                .on_click(cx.listener(|s, _, _, cx| {
+                    s.look_open = false;
+                    cx.notify();
+                }))
+                .child(div().absolute().top(px(46.0)).right(px(12.0)).child(crate::anim::enter(card, "look-anim", 0.0, -10.0)))
+                .into_any_element(),
+        )
     }
 
     fn render_confirm(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {

@@ -9,8 +9,9 @@ use super::*;
 use crate::audio;
 use crate::video;
 use crate::media::{self, Media, Pic};
-use gpui::{img, ImageSource, ObjectFit, ScrollStrategy};
-use std::collections::{HashMap, VecDeque};
+use crate::smooth::Scroller;
+use gpui::{img, ImageSource, ObjectFit};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Memory for thumbnails (decoded, BGRA).
 const THUMB_BYTES: usize = 320 << 20;
@@ -97,8 +98,18 @@ pub(super) struct Pane {
     sel: Option<NodeId>,
     pub layout: Layout,
     pub sort: Sort,
-    scroll: UniformListScrollHandle,
-    columns: Vec<UniformListScrollHandle>,
+    scroll: Scroller,
+    columns: Vec<Scroller>,
+    /// Columns side to side, and how many were open last frame.
+    hscroll: gpui::ScrollHandle,
+    chain_len: usize,
+    /// Items marked together (Ctrl/⌘-click, Shift-click, Ctrl/⌘ A), and
+    /// where a Shift range starts.
+    pub marked: HashSet<NodeId>,
+    anchor: Option<NodeId>,
+    /// The folder last drawn, and which way we went to get here (1 in, −1 out).
+    last_at: NodeId,
+    dir: f32,
     /// Its width, worked out from the window's each frame.
     width: f32,
 }
@@ -110,8 +121,14 @@ impl Default for Pane {
             sel: None,
             layout: Layout::List,
             sort: Sort::Size,
-            scroll: UniformListScrollHandle::new(),
+            scroll: Scroller::new(),
             columns: Vec::new(),
+            hscroll: gpui::ScrollHandle::new(),
+            chain_len: 0,
+            marked: HashSet::new(),
+            anchor: None,
+            last_at: ROOT,
+            dir: 0.0,
             width: 800.0,
         }
     }
@@ -200,6 +217,10 @@ impl Files {
         self.scrub = None;
         self.panes[1].at = ROOT;
         self.panes[1].sel = None;
+        for p in &mut self.panes {
+            p.marked.clear();
+            p.anchor = None;
+        }
         self.focus = 0;
         self.epoch += 1;
     }
@@ -272,7 +293,7 @@ impl Sift {
         } else {
             self.files.panes[1].at = id;
             self.files.panes[1].sel = None;
-            self.files.panes[1].scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.files.panes[1].scroll.to_top();
         }
         cx.notify();
     }
@@ -355,14 +376,15 @@ impl Sift {
                 if let Some(k) = chain.iter().position(|&c| c == parent) {
                     let list = self.list_of(parent, self.files.panes[p].sort);
                     if let (Some(i), Some(h)) = (list.iter().position(|&x| x == id), self.files.panes[p].columns.get(k)) {
-                        h.scroll_to_item(i, ScrollStrategy::Center);
+                        h.reveal(i as f32 * COL_ROW, COL_ROW);
                     }
                 }
             }
             _ => {
                 let list = self.pane_list(p);
                 if let Some(i) = list.iter().position(|&x| x == id) {
-                    self.files.panes[p].scroll.scroll_to_item(i / self.cols(p), ScrollStrategy::Center);
+                    let h = if self.files.panes[p].layout == Layout::Grid { self.files.tile_h() } else { LIST_ROW };
+                    self.files.panes[p].scroll.reveal((i / self.cols(p)) as f32 * h, h);
                 }
             }
         }
@@ -389,6 +411,64 @@ impl Sift {
         } else {
             cx.open_with_system(&t.path(id));
         }
+    }
+
+    /// A click on an item: alone, Ctrl/⌘ to mark more, Shift for a range,
+    /// twice to open.
+    fn click(&mut self, p: usize, id: NodeId, ev: &gpui::ClickEvent, cx: &mut Context<Self>) {
+        let m = ev.modifiers();
+        if ev.click_count() >= 2 && !m.shift && !m.secondary() {
+            self.open_item(p, id, cx);
+            return;
+        }
+        if m.shift {
+            self.extend_to(p, id);
+        } else if m.secondary() {
+            let pane = &mut self.files.panes[p];
+            if pane.marked.is_empty()
+                && let Some(s) = self.p_sel(p).filter(|&s| s != id && self.tree().node(s).parent == self.tree().node(id).parent)
+            {
+                self.files.panes[p].marked.insert(s);
+            }
+            let pane = &mut self.files.panes[p];
+            if !pane.marked.remove(&id) {
+                pane.marked.insert(id);
+            }
+            pane.anchor = Some(id);
+        } else {
+            self.files.panes[p].marked.clear();
+            self.files.panes[p].anchor = Some(id);
+        }
+        self.pick(p, id, cx);
+    }
+
+    /// Mark from the anchor to `to` (in the same folder).
+    fn extend_to(&mut self, p: usize, to: NodeId) {
+        let parent = self.tree().node(to).parent;
+        let anchor = self.files.panes[p].anchor.or(self.p_sel(p)).filter(|&a| self.tree().node(a).parent == parent).unwrap_or(to);
+        let list = self.list_of(parent, self.files.panes[p].sort);
+        let (Some(i), Some(j)) = (list.iter().position(|&x| x == anchor), list.iter().position(|&x| x == to)) else { return };
+        let (a, b) = (i.min(j), i.max(j));
+        let pane = &mut self.files.panes[p];
+        pane.marked = list[a..=b].iter().copied().collect();
+        pane.anchor = Some(anchor);
+    }
+
+    /// What the browser's actions apply to: the marked items, or the
+    /// selection.
+    pub(super) fn chosen(&self) -> Vec<NodeId> {
+        let p = self.files.focus;
+        let t = self.tree();
+        let marked: Vec<NodeId> = self.files.panes[p].marked.iter().copied().filter(|&id| !t.node(id).has(flags::REMOVED)).collect();
+        if marked.len() > 1 {
+            return marked;
+        }
+        self.p_sel(p).filter(|&s| !t.node(s).has(flags::REMOVED)).into_iter().collect()
+    }
+
+    fn marked_count(&self, p: usize) -> usize {
+        let t = self.tree();
+        self.files.panes[p].marked.iter().filter(|&&id| !t.node(id).has(flags::REMOVED)).count()
     }
 
     pub(super) fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
@@ -429,6 +509,25 @@ impl Sift {
                     self.files.info = !self.files.info;
                     cx.notify();
                 }
+                "a" => {
+                    let p = self.files.focus;
+                    let list = if self.files.panes[p].layout == Layout::Columns {
+                        let parent = self.p_sel(p).map(|s| self.tree().node(s).parent).unwrap_or(self.p_at(p));
+                        self.list_of(parent, self.files.panes[p].sort)
+                    } else {
+                        self.pane_list(p)
+                    };
+                    self.files.panes[p].marked = list.iter().copied().collect();
+                    cx.notify();
+                }
+                "c" => {
+                    let paths: Vec<String> = self.chosen().iter().map(|&id| self.tree().path(id).display().to_string()).collect();
+                    if paths.is_empty() {
+                        return false;
+                    }
+                    let what = if paths.len() > 1 { "paths" } else { "path" };
+                    self.copy(paths.join("\n"), what, cx);
+                }
                 "=" | "+" if self.files.panes[self.files.focus].layout == Layout::Grid => self.zoom_tiles(1.15, cx),
                 "-" if self.files.panes[self.files.focus].layout == Layout::Grid => self.zoom_tiles(1.0 / 1.15, cx),
                 _ => return false,
@@ -438,7 +537,21 @@ impl Sift {
         if m.alt || m.platform || m.control {
             return false;
         }
+        let shift = m.shift;
         match ks.key.as_str() {
+            "delete" => {
+                let ids = self.chosen();
+                if ids.is_empty() {
+                    return false;
+                }
+                self.ask_trash(ids, cx);
+                return true;
+            }
+            "escape" if !self.files.panes[self.files.focus].marked.is_empty() => {
+                self.files.panes[self.files.focus].marked.clear();
+                cx.notify();
+                return true;
+            }
             "f3" => {
                 self.toggle_split(cx);
                 return true;
@@ -493,8 +606,22 @@ impl Sift {
             None => 0,
             Some(i) => (i as isize + step).clamp(0, list.len() as isize - 1) as usize,
         };
+        self.mark_move(p, list[next], shift);
         self.pick(p, list[next], cx);
         true
+    }
+
+    /// Moving with the keys: Shift stretches the marks, else they go.
+    fn mark_move(&mut self, p: usize, to: NodeId, shift: bool) {
+        if shift {
+            if self.files.panes[p].anchor.is_none() {
+                self.files.panes[p].anchor = self.p_sel(p);
+            }
+            self.extend_to(p, to);
+        } else {
+            self.files.panes[p].marked.clear();
+            self.files.panes[p].anchor = Some(to);
+        }
     }
 
     /// Columns: ↑↓ within a column, → into a folder, ← back out.
@@ -516,9 +643,13 @@ impl Sift {
         let list = self.list_of(parent, sort);
         let i = list.iter().position(|&x| x == sel).unwrap_or(0) as isize;
         let to = |d: isize| list[(i + d).clamp(0, list.len() as isize - 1) as usize];
+        let shift = ks.modifiers.shift;
         match ks.key.as_str() {
-            "down" => self.pick(p, to(1), cx),
-            "up" => self.pick(p, to(-1), cx),
+            "down" | "up" => {
+                let next = to(if ks.key == "down" { 1 } else { -1 });
+                self.mark_move(p, next, shift);
+                self.pick(p, next, cx);
+            }
             "pagedown" => self.pick(p, to(10), cx),
             "pageup" => self.pick(p, to(-10), cx),
             "home" => self.pick(p, to(-(list.len() as isize)), cx),
@@ -846,7 +977,11 @@ impl Sift {
         }
         let first = self.render_pane(0, cx);
         let second = split.then(|| self.render_pane(1, cx));
-        let info = info_target.map(|id| self.render_preview(id, cx));
+        let info = if self.files.info && self.marked_count(focus) > 1 {
+            Some(self.render_marked(cx))
+        } else {
+            info_target.map(|id| self.render_preview(id, cx))
+        };
         div()
             .id("files")
             .flex_1()
@@ -963,11 +1098,35 @@ impl Sift {
                         out
                     }),
                 )
-                .track_scroll(self.files.panes[p].scroll.clone())
-                .size_full()
+                .track_scroll(self.files.panes[p].scroll.handle.clone())
+                .flex_1()
+                .min_h(px(0.0))
+                .relative()
+                .top(px(self.files.panes[p].scroll.stretch()))
                 .into_any_element()
             }
         };
+        // Moving between folders: in slides from the right, out from the left.
+        if self.files.panes[p].last_at != at {
+            let last = self.files.panes[p].last_at;
+            self.files.panes[p].dir = if t.is_ancestor(last, at) { 1.0 } else if t.is_ancestor(at, last) { -1.0 } else { 0.0 };
+            self.files.panes[p].last_at = at;
+            self.files.panes[p].marked.clear();
+            if layout != Layout::Columns {
+                self.files.panes[p].scroll.to_top();
+            }
+        }
+        let dir = self.files.panes[p].dir;
+        let key = SharedString::from(format!("pane-anim-{p}-{at}-{layout:?}"));
+        // Sized by flex, not percentages: a percentage of a stretched box comes out as nothing here.
+        let body = crate::anim::enter(div().flex_1().min_h(px(0.0)).flex().flex_col().child(body), key, 40.0 * dir, if dir == 0.0 { 10.0 } else { 0.0 });
+        let zoom: Option<crate::smooth::Zoom> = (layout == Layout::Grid).then(|| {
+            let this = cx.entity().downgrade();
+            Rc::new(move |f: f32, cx: &mut gpui::App| {
+                this.update(cx, |s, cx| s.zoom_tiles(f, cx)).ok();
+            }) as crate::smooth::Zoom
+        });
+        let catcher = (layout != Layout::Columns).then(|| self.files.panes[p].scroll.catcher_zoom(cx.entity_id(), zoom));
 
         div()
             .id(("pane", p))
@@ -984,7 +1143,7 @@ impl Sift {
                 }
             }))
             .child(toolbar)
-            .child(div().flex_1().min_h(px(0.0)).relative().child(body).when(n == 0, |d| {
+            .child(div().flex_1().min_h(px(0.0)).relative().overflow_hidden().flex().flex_col().children(catcher).child(body).when(n == 0, |d| {
                 d.child(div().absolute().size_full().flex().items_center().justify_center().text_color(theme::faint()).child("Empty"))
             }))
             .into_any_element()
@@ -1045,10 +1204,14 @@ impl Sift {
     fn render_columns(&mut self, p: usize, cx: &mut Context<Self>) -> AnyElement {
         let chain = self.chain(p);
         let sort = self.files.panes[p].sort;
-        let fit = ((self.files.panes[p].width / COL_W).floor() as usize).max(1);
-        let start = chain.len().saturating_sub(fit);
+        let start = 0;
+        if self.files.panes[p].chain_len != chain.len() {
+            // Opened or closed a column: keep the newest in view.
+            self.files.panes[p].chain_len = chain.len();
+            self.files.panes[p].hscroll.scroll_to_item(chain.len()); // the spacer after the last
+        }
         while self.files.panes[p].columns.len() < chain.len() {
-            self.files.panes[p].columns.push(UniformListScrollHandle::new());
+            self.files.panes[p].columns.push(Scroller::new());
         }
         let sel = self.p_sel(p);
         let mut cols: Vec<AnyElement> = Vec::new();
@@ -1058,8 +1221,7 @@ impl Sift {
             // The item chosen in this column: the next folder down, or the selection.
             let chosen = chain.get(k + 1).copied().or(sel.filter(|&s| self.tree().node(s).parent == folder));
             let active = chain.len() - 1 == k;
-            cols.push(
-                div()
+            let col = div()
                     .flex_none()
                     .w(px(COL_W))
                     .h_full()
@@ -1075,18 +1237,33 @@ impl Sift {
                                     .filter_map(|i| list.get(i).copied())
                                     .map(|id| {
                                         s.want_thumb(id, THUMB_SMALL, cx);
-                                        s.render_column_row(p, id, chosen == Some(id), active, cx)
+                                        let marked = s.files.panes[p].marked.contains(&id);
+                        s.render_column_row(p, id, chosen == Some(id) || marked, active || marked, cx)
                                     })
                                     .collect::<Vec<_>>()
                             }),
                         )
-                        .track_scroll(self.files.panes[p].columns[k].clone())
-                        .size_full(),
+                        .track_scroll(self.files.panes[p].columns[k].handle.clone())
+                        .size_full()
+                        .relative()
+                        .top(px(self.files.panes[p].columns[k].stretch())),
                     )
-                    .into_any_element(),
-            );
+                    .child(self.files.panes[p].columns[k].catcher(cx.entity_id()))
+                    .relative()
+                    .overflow_hidden();
+            // A new column slides out from the one before it.
+            cols.push(crate::anim::enter(col, SharedString::from(format!("colanim-{p}-{folder}")), -28.0, 0.0));
         }
-        div().size_full().flex().overflow_hidden().children(cols).into_any_element()
+        div()
+            .id(("columns", p))
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&self.files.panes[p].hscroll)
+            .children(cols)
+            .child(div().flex_none().w(px(40.0)).h_full())
+            .into_any_element()
     }
 
     fn render_column_row(&mut self, p: usize, id: NodeId, chosen: bool, active: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1106,10 +1283,10 @@ impl Sift {
             .when(chosen && !active, |d| d.bg(theme::raised()))
             .when(!chosen, |d| d.hover(|s| s.bg(theme::raised())))
             .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| {
-                if ev.click_count() >= 2 && !s.tree().node(id).is_dir() {
-                    s.open_item(p, id, cx);
+                if ev.click_count() >= 2 && s.tree().node(id).is_dir() {
+                    s.pick(p, id, cx); // columns open folders on one click
                 } else {
-                    s.pick(p, id, cx);
+                    s.click(p, id, ev, cx);
                 }
             }))
             .child(self.badge(id, 18.0))
@@ -1182,7 +1359,7 @@ impl Sift {
         let t = self.tree.clone().unwrap();
         let n = t.node(id);
         let whole = t.node(self.p_at(p)).size().max(1);
-        let sel = self.p_sel(p) == Some(id);
+        let sel = self.p_sel(p) == Some(id) || self.files.panes[p].marked.contains(&id);
         let playing = self.files.playing.as_ref().is_some_and(|x| x.id == id);
         let room = self.files.panes[p].width;
         div()
@@ -1196,13 +1373,7 @@ impl Sift {
             .cursor_pointer()
             .when(sel, |d| d.bg(Hsla { a: 0.35, ..theme::accent_dim() }))
             .when(!sel, |d| d.hover(|s| s.bg(theme::raised())))
-            .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| {
-                if ev.click_count() >= 2 {
-                    s.open_item(p, id, cx);
-                } else {
-                    s.pick(p, id, cx);
-                }
-            }))
+            .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| s.click(p, id, ev, cx)))
             .child(self.badge(id, 26.0))
             .child(
                 div()
@@ -1231,7 +1402,7 @@ impl Sift {
     fn render_tile(&mut self, p: usize, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
         let t = self.tree.clone().unwrap();
         let n = t.node(id);
-        let sel = self.p_sel(p) == Some(id);
+        let sel = self.p_sel(p) == Some(id) || self.files.panes[p].marked.contains(&id);
         let m = media_of(&t, id);
         let pic = self.files.thumb(id).cloned();
         let (tile, art_h) = (self.files.tile, self.files.art_h());
@@ -1253,13 +1424,7 @@ impl Sift {
             .cursor_pointer()
             .when(sel, |d| d.bg(Hsla { a: 0.45, ..theme::accent_dim() }))
             .when(!sel, |d| d.hover(|s| s.bg(theme::raised())))
-            .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| {
-                if ev.click_count() >= 2 {
-                    s.open_item(p, id, cx);
-                } else {
-                    s.pick(p, id, cx);
-                }
-            }))
+            .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| s.click(p, id, ev, cx)))
             .child(
                 div()
                     .relative()
@@ -1452,13 +1617,18 @@ impl Sift {
     /// A folder: what fills it, by kind, and its biggest items.
     fn render_folder_preview(&self, id: NodeId) -> AnyElement {
         let t = self.tree();
-        let total = t.node(id).size().max(1);
+        let items: Vec<NodeId> = t.children(id).filter(|&c| !t.node(c).has(flags::REMOVED)).collect();
+        self.render_breakdown(&items, "BIGGEST INSIDE")
+    }
+
+    /// What a set of items is made of, and the biggest of them. `items`
+    /// biggest first, or not: they're sorted here.
+    fn render_breakdown(&self, items: &[NodeId], biggest_title: &'static str) -> AnyElement {
+        let t = self.tree();
+        let total = items.iter().map(|&c| t.node(c).size()).sum::<u64>().max(1);
         let mut by: HashMap<Category, u64> = HashMap::new();
-        for c in t.children(id) {
+        for &c in items {
             let n = t.node(c);
-            if n.has(flags::REMOVED) {
-                continue;
-            }
             let cat = if n.is_dir() {
                 self.a.kinds.as_ref().and_then(|k| k.get(c as usize)).map(|(c, _)| *c).unwrap_or(Category::Other)
             } else {
@@ -1469,7 +1639,9 @@ impl Sift {
         let mut by: Vec<(Category, u64)> = by.into_iter().filter(|x| x.1 > 0).collect();
         by.sort_by_key(|x| std::cmp::Reverse(x.1));
         let wide = PREVIEW_W - 32.0;
-        let biggest: Vec<NodeId> = t.children(id).filter(|&c| !t.node(c).has(flags::REMOVED)).take(6).collect();
+        let mut biggest: Vec<NodeId> = items.to_vec();
+        biggest.sort_by_key(|&c| std::cmp::Reverse(t.node(c).size()));
+        biggest.truncate(6);
         let top = biggest.first().map(|&c| t.node(c).size()).unwrap_or(1).max(1);
         div()
             .flex()
@@ -1489,7 +1661,7 @@ impl Sift {
                     .child(swatch(colors::category_color(c)))
                     .child(format!("{} {:.0}%", c.name().to_lowercase(), b as f64 / total as f64 * 100.0))
             })))
-            .child(div().mt(px(4.0)).text_size(px(10.5)).text_color(theme::faint()).child("BIGGEST INSIDE"))
+            .child(div().mt(px(4.0)).text_size(px(10.5)).text_color(theme::faint()).child(biggest_title))
             .children(biggest.into_iter().map(|c| {
                 let n = t.node(c);
                 div()
@@ -1502,6 +1674,77 @@ impl Sift {
                     .child(bar(n.size() as f32 / top as f32, theme::accent(), 50.0))
                     .child(div().flex_none().w(px(64.0)).flex().justify_end().text_color(theme::muted()).child(bytes(n.size())))
             }))
+            .into_any_element()
+    }
+
+    /// The info panel with several items marked: what they add up to, and
+    /// what to do with them all.
+    fn render_marked(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let ids = self.chosen();
+        let t = self.tree.clone().unwrap();
+        let total: u64 = ids.iter().map(|&id| t.node(id).size()).sum();
+        let files: u64 = ids.iter().map(|&id| if t.node(id).is_dir() { t.node(id).items } else { 1 }).sum();
+        let newest = ids.iter().map(|&id| t.node(id).mtime).max().unwrap_or(0);
+        let fact = |k: &'static str, v: String| {
+            div().flex().gap(px(10.0)).text_size(px(12.0)).child(div().w(px(80.0)).text_color(theme::faint()).child(k)).child(v)
+        };
+        let n = ids.len();
+        div()
+            .id("marked")
+            .flex_none()
+            .w(px(PREVIEW_W))
+            .h_full()
+            .overflow_y_scroll()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .bg(theme::panel())
+            .border_l_1()
+            .border_color(theme::line())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(format!("{} items", count(n as u64))))
+                    .child(mini("clear-marks", "Clear").on_click(cx.listener(|s, _, _, cx| {
+                        let p = s.files.focus;
+                        s.files.panes[p].marked.clear();
+                        cx.notify();
+                    }))),
+            )
+            .child(div().text_size(px(28.0)).font_weight(FontWeight::BOLD).text_color(theme::accent()).child(bytes(total)))
+            .child(self.render_breakdown(&ids, "BIGGEST OF THESE"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .mt(px(4.0))
+                    .child(fact("Files", count(files)))
+                    .child(fact("Newest", age(newest, now()))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(button("marked-copy", "Copy paths").on_click(cx.listener(|s, _, _, cx| {
+                        let paths: Vec<String> = s.chosen().iter().map(|&id| s.tree().path(id).display().to_string()).collect();
+                        s.copy(paths.join("\n"), "paths", cx);
+                    })))
+                    .when(!clean::read_only(), |d| {
+                        d.child(
+                            button("marked-trash", "Move to Trash")
+                                .text_color(theme::danger())
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    let ids = s.chosen();
+                                    s.ask_trash(ids, cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(div().text_size(px(11.0)).text_color(theme::faint()).child("Ctrl/⌘-click to add or take away, Shift-click for a range, Esc to clear."))
             .into_any_element()
     }
 

@@ -31,7 +31,35 @@ pub fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// SIFT_MOTION=reduced turns animation off.
+/// "Still" in the look menu (or SIFT_MOTION=reduced) turns animation off.
 pub fn reduced_motion() -> bool {
-    std::env::var("SIFT_MOTION").is_ok_and(|v| v == "reduced")
+    crate::theme::look().motion == 2
+}
+
+/// "Calm" shortens and softens; "Still" stops.
+pub fn motion_scale() -> f32 {
+    match crate::theme::look().motion {
+        0 => 1.0,
+        1 => 0.6,
+        _ => 0.0,
+    }
+}
+
+/// Bring an element in: it fades up and slides `dx`, `dy` pixels into
+/// place. Plays again whenever `key` changes (a new folder, a new tab).
+pub fn enter<E>(el: E, key: impl Into<gpui::ElementId>, dx: f32, dy: f32) -> gpui::AnyElement
+where
+    E: gpui::IntoElement + gpui::Styled + 'static,
+{
+    use gpui::{px, Animation, AnimationExt, IntoElement};
+    let m = motion_scale();
+    if m == 0.0 {
+        return el.into_any_element();
+    }
+    let ms = if m < 1.0 { 200 } else { 300 };
+    let (dx, dy) = (dx * m, dy * m);
+    el.with_animation(key, Animation::new(Duration::from_millis(ms)).with_easing(gpui::ease_out_quint()), move |e, t| {
+        e.opacity(0.15 + 0.85 * t).relative().left(px(dx * (1.0 - t))).top(px(dy * (1.0 - t)))
+    })
+    .into_any_element()
 }

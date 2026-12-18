@@ -79,15 +79,7 @@ pub fn color(mode: Mode, p: &Paint, id: NodeId, hue: f32, depth: u8) -> Hsla {
     let node = p.tree.node(id);
     let d = depth as f32;
     let mut c = match mode {
-        Mode::Folders => {
-            let file = !node.is_dir();
-            hsla(
-                hue.rem_euclid(1.0),
-                (0.66 - 0.05 * d - if file { 0.14 } else { 0.0 }).max(0.2),
-                (0.5 + 0.035 * d + if file { 0.04 } else { 0.0 }).min(0.74),
-                1.0,
-            )
-        }
+        Mode::Folders => folder_color(hue, d, !node.is_dir()),
         Mode::Age => age_color((p.now - node.mtime) as f32 / 86_400.0),
         Mode::Kind => match p.kinds {
             Some(k) => {
@@ -132,4 +124,30 @@ pub fn color(mode: Mode, p: &Paint, id: NodeId, hue: f32, depth: u8) -> Hsla {
         }
     }
     c
+}
+
+/// Colouring by folder, in the palette chosen in the look menu. `hue` is
+/// the place around the circle (0..1), `d` the depth.
+pub fn folder_color(hue: f32, d: f32, file: bool) -> Hsla {
+    folder_color_in(crate::theme::look(), hue, d, file)
+}
+
+pub fn folder_color_in(look: crate::theme::Look, hue: f32, d: f32, file: bool) -> Hsla {
+    let h = hue.rem_euclid(1.0);
+    let s = (0.66 - 0.05 * d - if file { 0.14 } else { 0.0 }).max(0.2);
+    let l = (0.5 + 0.035 * d + if file { 0.04 } else { 0.0 }).min(0.74);
+    match look.palette {
+        // Soft: less colour, more light.
+        1 => hsla(h, s * 0.55, (l + 0.12).min(0.8), 1.0),
+        // Bright and saturated, a little darker so it glows.
+        2 => hsla(h, (s + 0.3).min(1.0), (l + 0.02).min(0.66), 1.0),
+        // One colour: the accent, varied a little by place, lighter deeper.
+        3 => {
+            let a = crate::theme::ACCENTS[look.accent as usize].1 / 360.0;
+            hsla((a + (h - 0.5) * 0.12).rem_euclid(1.0), (0.25 + 0.4 * h).min(0.7), (0.36 + 0.06 * d + 0.12 * h).min(0.8), 1.0)
+        }
+        // Sunset: magenta through orange to gold.
+        4 => hsla((0.88 + h * 0.27).rem_euclid(1.0), (s + 0.15).min(0.9), l, 1.0),
+        _ => hsla(h, s, l, 1.0),
+    }
 }
