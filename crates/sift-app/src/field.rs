@@ -228,8 +228,15 @@ mod tests {
     use gpui::{Keystroke, Modifiers};
 
     fn key(f: &mut Field, k: &str, ctrl: bool, shift: bool) {
+        // Moving by word is ⌥ on macOS, Ctrl elsewhere.
+        let by_word = matches!(k, "left" | "right" | "backspace" | "delete");
+        let modifiers = if cfg!(target_os = "macos") && by_word {
+            Modifiers { alt: ctrl, shift, ..Default::default() }
+        } else {
+            Modifiers { control: ctrl, shift, ..Default::default() }
+        };
         let ks = Keystroke {
-            modifiers: Modifiers { control: ctrl, shift, ..Default::default() },
+            modifiers,
             key: k.into(),
             key_char: (k.chars().count() == 1 && !ctrl).then(|| k.to_string()),
         };
