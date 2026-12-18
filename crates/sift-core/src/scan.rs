@@ -46,6 +46,7 @@ struct Ctx<'a> {
     opts: &'a ScanOptions,
     progress: &'a Progress,
     root_dev: u64,
+    cluster: u64,
     errors: Mutex<Vec<ScanError>>,
     linked_files: AtomicU64,
     mount_points: AtomicU64,
@@ -127,6 +128,7 @@ pub fn scan(root: &Path, opts: &ScanOptions, progress: &Progress) -> io::Result<
         opts,
         progress,
         root_dev: m.dev,
+        cluster: platform::cluster_size(&root),
         errors: Mutex::new(Vec::new()),
         linked_files: AtomicU64::new(0),
         mount_points: AtomicU64::new(0),
@@ -208,7 +210,10 @@ fn fill(dir: &mut Temp, path: &Path, ctx: &Ctx) {
                 continue;
             }
         };
-        let m = platform::meta(&md);
+        let mut m = platform::meta(&md);
+        if m.kind == Kind::File {
+            m.allocated = platform::allocated(|| ent.path(), &md, &m, ctx.cluster);
+        }
         let mut t = Temp::new(ent.file_name(), &m);
 
         match m.kind {

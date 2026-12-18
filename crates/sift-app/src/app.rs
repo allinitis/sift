@@ -138,6 +138,8 @@ pub struct Sift {
     error: Option<String>,
     /// SIFT_VIEW's at:PATH, applied once a tree is loaded.
     pending_at: Option<PathBuf>,
+    /// What deleting a node would really free (None while measuring).
+    space: std::collections::HashMap<NodeId, Option<sift_core::space::Space>>,
 }
 
 fn home() -> PathBuf {
@@ -200,6 +202,7 @@ impl Sift {
             recent: store::list().unwrap_or_default(),
             error: None,
             pending_at: None,
+            space: Default::default(),
         };
         // For screenshots and testing: SIFT_VIEW=treemap,age,junk,search:size>1G
         if let Ok(v) = std::env::var("SIFT_VIEW") {
@@ -318,6 +321,7 @@ impl Sift {
         self.found = None;
         self.hi = None;
         self.checked.clear();
+        self.space.clear();
         self.stage = Stage::Ready;
         if self.tab == Tab::Search && self.search.text.is_empty() {
             self.tab = Tab::Browse;
@@ -831,6 +835,37 @@ impl Sift {
             "home" => self.go(ROOT, cx),
             _ => {}
         }
+    }
+
+    fn measure_space(&mut self, id: NodeId, cx: &mut Context<Self>) {
+        if self.space.contains_key(&id) {
+            return;
+        }
+        let path = self.tree().path(id);
+        let version = self.version;
+        self.space.insert(id, None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_executor()
+                .spawn(async move { sift_core::space::measure(&path, &sift_core::space::Progress::default()) })
+                .await;
+            this.update(cx, |s, cx| {
+                if s.version == version {
+                    match r {
+                        Ok(sp) => {
+                            s.space.insert(id, Some(sp));
+                        }
+                        Err(_) => {
+                            s.space.remove(&id);
+                        }
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
@@ -1358,7 +1393,7 @@ impl Sift {
                     .flex_col()
                     .child(self.render_crumbs(cx))
                     .child(self.render_chart(window, cx))
-                    .child(self.render_info())
+                    .child(self.render_info(cx))
                     .child(self.render_status()),
             )
     }
@@ -1569,7 +1604,7 @@ impl Sift {
             .children(labels)
     }
 
-    fn render_info(&self) -> impl IntoElement {
+    fn render_info(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.tree();
         let show = self.hover.or(self.selected).unwrap_or(self.at);
         let n = t.node(show);
@@ -1611,6 +1646,22 @@ impl Sift {
                     .child(swatch(theme::safety(f.safety())))
                     .child(div().truncate().child(format!("{} ({}): {}", f.rule.title, f.safety().name(), f.rule.why)))
             }))
+            .when(sift_core::space::supported() && finding.is_none(), |d| {
+                d.child(match self.space.get(&show) {
+                    None => mini(("space", show as usize), "What would deleting free?")
+                        .on_click(cx.listener(move |s, _, _, cx| s.measure_space(show, cx)))
+                        .into_any_element(),
+                    Some(None) => div().text_color(theme::faint()).child("measuring…").into_any_element(),
+                    Some(Some(sp)) => div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(div().text_color(theme::shrink()).child(format!("frees {}", bytes(sp.exclusive))))
+                        .when(sp.shared > 0, |d| {
+                            d.child(div().text_color(theme::faint()).child(format!("{} shared with snapshots or copies", bytes(sp.shared))))
+                        })
+                        .into_any_element(),
+                })
+            })
             .child(div().flex_1())
             .child(self.render_legend())
     }

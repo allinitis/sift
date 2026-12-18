@@ -91,6 +91,8 @@ enum Cmd {
         #[arg(short = 'n', default_value_t = 25)]
         n: usize,
     },
+    /// How much deleting a folder would really free (shared with snapshots or copies, or not)
+    Space { path: PathBuf },
     /// Scan, then write a report to send back to the developer
     SelfTest {
         path: Option<PathBuf>,
@@ -158,6 +160,19 @@ fn main() -> Result<()> {
         Cmd::Find { query, scan, n } => find(&load(scan.as_deref())?, &query.join(" "), n)?,
         Cmd::Junk { scan, all } => junk(&load(scan.as_deref())?, all),
         Cmd::Dupes { scan, min_mb, folders_only, n } => dupes(&load(scan.as_deref())?, min_mb, folders_only, n),
+        Cmd::Space { path } => {
+            let started = std::time::Instant::now();
+            let s = sift_core::space::measure(&path, &sift_core::space::Progress::default())?;
+            if !s.measured {
+                println!("This system can't tell shared data apart; everything counts as freed.");
+            }
+            println!("{:>10}  would be freed", bytes(s.exclusive));
+            println!("{:>10}  shared with snapshots or copies (stays on disk)", bytes(s.shared));
+            if s.compressed > 0 {
+                println!("{:>10}  of that is stored compressed (takes less on disk)", bytes(s.compressed));
+            }
+            eprintln!("{} files · {} unreadable · {}", count(s.files), count(s.errors), duration_ms(started.elapsed().as_millis() as u64));
+        }
         Cmd::SelfTest { path, scan: sa } => {
             let tree = run_scan(path, &sa)?;
             let report = selftest::report(&tree);
@@ -174,6 +189,13 @@ fn run_scan(path: Option<PathBuf>, sa: &ScanArgs) -> Result<Tree> {
     let path = match path {
         Some(p) => p,
         None => dirs_home()?,
+    };
+    let path = {
+        let eff = sift_core::platform::effective_root(&path);
+        if eff != path {
+            eprintln!("note: scanning {} (where macOS keeps everything of yours) instead of {}", eff.display(), path.display());
+        }
+        eff
     };
     let mut opts = ScanOptions { one_file_system: !sa.cross_mounts, threads: sa.threads, ..Default::default() };
     for x in &sa.exclude {

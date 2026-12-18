@@ -75,7 +75,26 @@ pub fn save(tree: &Tree, path: &Path) -> io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// Save into [`scans_dir`] under a name made from the time and the root.
+/// How many scans of each folder are kept.
+pub const KEEP_PER_ROOT: usize = 5;
+
+/// Remove all but the newest `keep` scans of each folder. Returns how
+/// many files went.
+pub fn prune(keep: usize) -> io::Result<usize> {
+    let mut seen: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    let mut removed = 0;
+    for (path, meta) in list()? {
+        let n = seen.entry(meta.root_path()).or_default();
+        *n += 1;
+        if *n > keep && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Save into [`scans_dir`] under a name made from the time and the root,
+/// then keep only the newest [`KEEP_PER_ROOT`] scans of that folder.
 pub fn save_auto(tree: &Tree) -> io::Result<PathBuf> {
     let dir = scans_dir();
     fs::create_dir_all(&dir)?;
@@ -91,6 +110,7 @@ pub fn save_auto(tree: &Tree) -> io::Result<PathBuf> {
     let root: String = root.chars().take(60).collect();
     let path = dir.join(format!("{}-{}.{EXTENSION}", tree.meta.scanned_at, root));
     save(tree, &path)?;
+    let _ = prune(KEEP_PER_ROOT);
     Ok(path)
 }
 

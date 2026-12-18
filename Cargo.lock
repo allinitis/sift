@@ -5203,12 +5203,14 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "dirs 6.0.0",
+ "libc",
  "lz4_flex",
  "postcard",
  "rayon",
  "serde",
  "sysinfo 0.37.2",
  "tempfile",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

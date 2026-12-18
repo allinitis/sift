@@ -160,7 +160,7 @@ pub fn paint(window: &mut Window, g: &Geo, segs: &[Seg], colors: &[Hsla], v: Vie
         }
         let mut c = c;
         // Rings arriving from outside fade in.
-        if v.shift > 0.0 || v.shift < 0.0 {
+        if v.shift != 0.0 {
             c.a *= fade;
         }
         if Some(seg.id) == hover {

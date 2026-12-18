@@ -131,7 +131,7 @@ pub fn dominant(tree: &Tree) -> Vec<(Category, u8)> {
             let s = &sums[slot[id as usize] as usize];
             let total: u64 = s.iter().sum();
             let (best, &b) = s.iter().enumerate().max_by_key(|&(_, b)| *b).unwrap();
-            let share = if total == 0 { 0 } else { (b * 255 / total) as u8 };
+            let share = (b as u128 * 255).checked_div(total as u128).unwrap_or(0) as u8;
             out[id as usize] = (ALL[best], share);
             (None, 0)
         } else {

@@ -10,6 +10,7 @@ pub mod platform;
 pub mod query;
 pub mod scan;
 pub mod selftest;
+pub mod space;
 pub mod store;
 pub mod tree;
 
