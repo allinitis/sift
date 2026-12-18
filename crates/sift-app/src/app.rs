@@ -147,6 +147,7 @@ pub struct Sift {
     pending_pick: Option<PathBuf>,
     /// SIFT_VIEW's play:SECONDS: the picked item starts playing there.
     pending_play: Option<f64>,
+    pending_split: bool,
     /// What deleting a node would really free (None while measuring).
     space: std::collections::HashMap<NodeId, Option<sift_core::space::Space>>,
     /// The pointer over the chart, in window coordinates.
@@ -230,6 +231,7 @@ impl Sift {
             pending_hover: None,
             pending_pick: None,
             pending_play: None,
+            pending_split: false,
             space: Default::default(),
             mouse: None,
             label_scale: 1.0,
@@ -247,7 +249,11 @@ impl Sift {
                     "rings" => s.chart = Chart::Rings,
                     "treemap" => s.chart = Chart::Treemap,
                     "files" => s.chart = Chart::Files,
-                    "grid" => s.files.grid = true,
+                    "grid" => s.files.panes[0].layout = files::Layout::Grid,
+                    "columns" => s.files.panes[0].layout = files::Layout::Columns,
+                    "split" => s.pending_split = true,
+                    "noinfo" => s.files.info = false,
+                    p if p.starts_with("tile:") => s.files.tile = p[5..].parse::<f32>().unwrap_or(156.0).clamp(files::TILE_MIN, files::TILE_MAX),
                     p if p.starts_with("pick:") => s.pending_pick = Some(PathBuf::from(&p[5..])),
                     p if p.starts_with("play:") => s.pending_play = p[5..].parse().ok(),
                     "folders" => s.mode = Mode::Folders,
@@ -374,12 +380,19 @@ impl Sift {
         if !self.search.text.is_empty() {
             self.run_search(cx);
         }
+        if std::mem::take(&mut self.pending_split) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(2600)).await;
+                this.update(cx, |s, cx| s.toggle_split(cx)).ok();
+            })
+            .detach();
+        }
         if let Some(p) = self.pending_pick.take() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(2500)).await;
                 this.update(cx, |s, cx| {
                     if let Some(id) = s.tree.as_ref().and_then(|t| t.find(&p)) {
-                        s.pick(id, cx);
+                        s.pick(0, id, cx);
                     }
                 })
                 .ok();
@@ -924,7 +937,7 @@ impl Sift {
             return;
         }
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
-        if self.chart == Chart::Files && !ctrl && !self.searching && self.files_key(ks, cx) {
+        if self.chart == Chart::Files && !self.searching && self.files_key(ks, cx) {
             return;
         }
         if ctrl && matches!(ks.key.as_str(), "=" | "+" | "-" | "0") {

@@ -1,8 +1,9 @@
-//! The file browser: the folder in focus as a list or a grid of
-//! thumbnails, straight from the scan (no disk reads to list), with a
-//! preview of the selected item: pictures, video stills you can scrub,
-//! sound with a waveform you can play, the start of text files, and what
-//! fills a folder.
+//! The file browser, after Finder: the folder as a list, a grid of
+//! thumbnails you can zoom, or columns that open folder by folder; two
+//! panes side by side if wanted; and an info panel that previews the
+//! selection (pictures, video that plays, sound with a waveform, text,
+//! what fills a folder). Everything is listed straight from the scan, so
+//! nothing waits on the disk. The info panel and the side panel fold away.
 
 use super::*;
 use crate::audio;
@@ -11,18 +12,21 @@ use crate::media::{self, Media, Pic};
 use gpui::{img, ImageSource, ObjectFit, ScrollStrategy};
 use std::collections::{HashMap, VecDeque};
 
-/// Thumbnails held at once (about 256 KB each).
-const KEEP_THUMBS: usize = 700;
+/// Memory for thumbnails (decoded, BGRA).
+const THUMB_BYTES: usize = 320 << 20;
 /// Thumbnails made at once.
 const THUMB_JOBS: usize = 4;
-const THUMB: u32 = 256;
+const THUMB_SMALL: u32 = 256;
+const THUMB_BIG: u32 = 512;
 const LIST_ROW: f32 = 36.0;
-const TILE_W: f32 = 156.0;
-const TILE_H: f32 = 176.0;
+const COL_ROW: f32 = 30.0;
+const COL_W: f32 = 250.0;
+pub(super) const TILE_MIN: f32 = 96.0;
+pub(super) const TILE_MAX: f32 = 380.0;
 const PREVIEW_W: f32 = 420.0;
 const STRIP: usize = 8;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub(super) enum Sort {
     #[default]
     Size,
@@ -31,10 +35,20 @@ pub(super) enum Sort {
     Kind,
 }
 
-pub(super) enum Thumb {
-    Loading,
-    Ready(Pic),
-    Failed,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(super) enum Layout {
+    #[default]
+    List,
+    Grid,
+    Columns,
+}
+
+#[derive(Default)]
+pub(super) struct Thumb {
+    pic: Option<Pic>,
+    size: u32,
+    loading: bool,
+    failed: bool,
 }
 
 pub(super) enum Pv {
@@ -75,20 +89,54 @@ impl Playing {
     }
 }
 
-pub(super) struct Files {
+/// One browser pane. The first follows the app's folder and selection
+/// (so the charts, crumbs and panel agree with it); the second, in split
+/// view, has its own.
+pub(super) struct Pane {
+    at: NodeId,
+    sel: Option<NodeId>,
+    pub layout: Layout,
     pub sort: Sort,
-    pub grid: bool,
-    list: Rc<Vec<NodeId>>,
-    key: Option<(NodeId, Sort, u64, u64)>,
     scroll: UniformListScrollHandle,
-    bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// The list's width, worked out from the window's each frame.
-    list_w: f32,
-    /// Where the waveform was drawn, for clicks on it.
+    columns: Vec<UniformListScrollHandle>,
+    /// Its width, worked out from the window's each frame.
+    width: f32,
+}
+
+impl Default for Pane {
+    fn default() -> Self {
+        Pane {
+            at: ROOT,
+            sel: None,
+            layout: Layout::List,
+            sort: Sort::Size,
+            scroll: UniformListScrollHandle::new(),
+            columns: Vec::new(),
+            width: 800.0,
+        }
+    }
+}
+
+pub(super) struct Files {
+    pub panes: [Pane; 2],
+    /// Two panes side by side.
+    pub split: bool,
+    /// The pane the keys go to, and whose selection the info panel shows.
+    pub focus: usize,
+    /// The info panel (preview and facts) is open.
+    pub info: bool,
+    /// Grid tiles' width.
+    pub tile: f32,
+    /// Sorted contents of folders, until the tree changes.
+    lists: HashMap<(NodeId, Sort), Rc<Vec<NodeId>>>,
+    lists_key: (u64, u64),
+    /// Where the zoom slider, the waveform and the seek bar were drawn.
+    slider: Rc<Cell<Bounds<Pixels>>>,
     wave: Rc<Cell<Bounds<Pixels>>>,
     thumbs: HashMap<NodeId, Thumb>,
     order: VecDeque<NodeId>,
-    queue: Vec<NodeId>,
+    thumb_bytes: usize,
+    queue: Vec<(NodeId, u32)>,
     busy: usize,
     /// Images let go of, freed from the GPU a moment later (freeing one at
     /// once can pull it from under an upload in flight: gpui panics).
@@ -103,16 +151,18 @@ pub(super) struct Files {
 impl Default for Files {
     fn default() -> Self {
         Files {
-            sort: Sort::Size,
-            grid: false,
-            list: Rc::new(Vec::new()),
-            key: None,
-            scroll: UniformListScrollHandle::new(),
-            bounds: Rc::new(Cell::new(Bounds::default())),
-            list_w: 800.0,
+            panes: [Pane::default(), Pane::default()],
+            split: false,
+            focus: 0,
+            info: true,
+            tile: 156.0,
+            lists: HashMap::new(),
+            lists_key: (0, 0),
+            slider: Rc::new(Cell::new(Bounds::default())),
             wave: Rc::new(Cell::new(Bounds::default())),
             thumbs: HashMap::new(),
             order: VecDeque::new(),
+            thumb_bytes: 0,
             queue: Vec::new(),
             busy: 0,
             graveyard: Vec::new(),
@@ -124,12 +174,17 @@ impl Default for Files {
     }
 }
 
+fn pic_bytes(p: &Pic) -> usize {
+    let s = p.size(0);
+    (s.width.0.max(0) as usize) * (s.height.0.max(0) as usize) * 4
+}
+
 impl Files {
     /// A new tree: node ids mean other things now.
     pub fn reset(&mut self) {
         let now = Instant::now();
         for (_, t) in self.thumbs.drain() {
-            if let Thumb::Ready(p) = t {
+            if let Some(p) = t.pic {
                 self.graveyard.push((p, now));
             }
         }
@@ -137,10 +192,15 @@ impl Files {
             self.bury_preview(pv);
         }
         self.order.clear();
+        self.thumb_bytes = 0;
         self.queue.clear();
-        self.key = None;
+        self.busy = 0;
+        self.lists.clear();
         self.playing = None;
         self.scrub = None;
+        self.panes[1].at = ROOT;
+        self.panes[1].sel = None;
+        self.focus = 0;
         self.epoch += 1;
     }
 
@@ -160,10 +220,15 @@ impl Files {
     }
 
     fn thumb(&self, id: NodeId) -> Option<&Pic> {
-        match self.thumbs.get(&id) {
-            Some(Thumb::Ready(p)) => Some(p),
-            _ => None,
-        }
+        self.thumbs.get(&id).and_then(|t| t.pic.as_ref())
+    }
+
+    fn tile_h(&self) -> f32 {
+        self.art_h() + 64.0
+    }
+
+    fn art_h(&self) -> f32 {
+        (self.tile - 18.0) * 0.76
     }
 }
 
@@ -180,88 +245,246 @@ fn tag(t: &Tree, id: NodeId) -> String {
 }
 
 impl Sift {
-    // ── state ───────────────────────────────────────────────────────────
+    // ── panes ───────────────────────────────────────────────────────────
 
-    /// The folder's contents, sorted (cached until something changes).
-    pub(super) fn file_list(&mut self) -> Rc<Vec<NodeId>> {
-        let key = (self.at, self.files.sort, self.version, self.tree_edits);
-        if self.files.key == Some(key) {
-            return self.files.list.clone();
-        }
-        let t = self.tree.clone().unwrap();
-        let mut v: Vec<NodeId> = t.children(self.at).filter(|&c| !t.node(c).has(flags::REMOVED)).collect();
-        match self.files.sort {
-            Sort::Size => {} // already biggest first
-            Sort::Name => v.sort_by_cached_key(|&c| (!t.node(c).is_dir(), t.name_lossy(c).to_lowercase())),
-            Sort::Date => v.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime)),
-            Sort::Kind => v.sort_by_cached_key(|&c| (!t.node(c).is_dir(), t.extension(c).unwrap_or_default().to_lowercase(), std::cmp::Reverse(t.node(c).size()))),
-        }
-        self.files.list = Rc::new(v);
-        self.files.key = Some(key);
-        self.files.list.clone()
+    /// The folder pane `p` shows.
+    pub(super) fn p_at(&self, p: usize) -> NodeId {
+        if p == 0 { self.at } else { self.files.panes[1].at }
     }
 
-    fn cols(&self) -> usize {
-        if !self.files.grid {
-            return 1;
-        }
-        ((self.files.list_w - 16.0) / TILE_W).floor().max(1.0) as usize
+    /// What's selected in pane `p`.
+    pub(super) fn p_sel(&self, p: usize) -> Option<NodeId> {
+        if p == 0 { self.selected } else { self.files.panes[1].sel }
     }
 
-    /// Select an item in the browser and start its preview.
-    pub(super) fn pick(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        self.selected = Some(id);
-        let list = self.file_list();
-        if let Some(i) = list.iter().position(|&x| x == id) {
-            self.files.scroll.scroll_to_item(i / self.cols(), ScrollStrategy::Center);
+    fn set_sel(&mut self, p: usize, id: Option<NodeId>) {
+        if p == 0 {
+            self.selected = id;
+        } else {
+            self.files.panes[1].sel = id;
         }
-        self.load_preview(id, cx);
+    }
+
+    /// Open a folder in pane `p`.
+    fn p_go(&mut self, p: usize, id: NodeId, cx: &mut Context<Self>) {
+        if p == 0 {
+            self.go(id, cx);
+        } else {
+            self.files.panes[1].at = id;
+            self.files.panes[1].sel = None;
+            self.files.panes[1].scroll.scroll_to_item(0, ScrollStrategy::Top);
+        }
         cx.notify();
     }
 
-    fn open_item(&mut self, id: NodeId, cx: &mut Context<Self>) {
+    fn p_up(&mut self, p: usize, cx: &mut Context<Self>) {
+        let parent = self.tree().node(self.p_at(p)).parent;
+        if parent != sift_core::tree::NO_NODE {
+            let from = self.p_at(p);
+            self.p_go(p, parent, cx);
+            self.set_sel(p, Some(from));
+        }
+    }
+
+    /// A folder's contents, sorted as pane `p` sorts (cached).
+    pub(super) fn list_of(&mut self, folder: NodeId, sort: Sort) -> Rc<Vec<NodeId>> {
+        let key = (self.version, self.tree_edits);
+        if self.files.lists_key != key || self.files.lists.len() > 64 {
+            self.files.lists.clear();
+            self.files.lists_key = key;
+        }
+        if let Some(l) = self.files.lists.get(&(folder, sort)) {
+            return l.clone();
+        }
+        let t = self.tree.clone().unwrap();
+        let mut v: Vec<NodeId> = t.children(folder).filter(|&c| !t.node(c).has(flags::REMOVED)).collect();
+        match sort {
+            Sort::Size => {} // already biggest first
+            Sort::Name => v.sort_by_cached_key(|&c| (!t.node(c).is_dir(), t.name_lossy(c).to_lowercase())),
+            Sort::Date => v.sort_by_key(|&c| std::cmp::Reverse(t.node(c).mtime)),
+            Sort::Kind => v.sort_by_cached_key(|&c| {
+                (!t.node(c).is_dir(), t.extension(c).unwrap_or_default().to_lowercase(), std::cmp::Reverse(t.node(c).size()))
+            }),
+        }
+        let v = Rc::new(v);
+        self.files.lists.insert((folder, sort), v.clone());
+        v
+    }
+
+    fn pane_list(&mut self, p: usize) -> Rc<Vec<NodeId>> {
+        let (at, sort) = (self.p_at(p), self.files.panes[p].sort);
+        self.list_of(at, sort)
+    }
+
+    fn cols(&self, p: usize) -> usize {
+        if self.files.panes[p].layout != Layout::Grid {
+            return 1;
+        }
+        ((self.files.panes[p].width - 16.0) / self.files.tile).floor().max(1.0) as usize
+    }
+
+    /// Columns view: the folders open from the pane's folder down to the
+    /// selection, each one a column.
+    fn chain(&self, p: usize) -> Vec<NodeId> {
+        let t = self.tree();
+        let at = self.p_at(p);
+        let mut chain = vec![at];
+        if let Some(s) = self.p_sel(p)
+            && s != at
+            && t.is_ancestor(at, s)
+        {
+            let mut down: Vec<NodeId> = t.ancestors(s).take_while(|&a| a != at).collect();
+            down.reverse();
+            chain.extend(down);
+            if t.node(s).is_dir() {
+                chain.push(s);
+            }
+        }
+        chain
+    }
+
+    /// Select an item in pane `p` and show it.
+    pub(super) fn pick(&mut self, p: usize, id: NodeId, cx: &mut Context<Self>) {
+        self.files.focus = p;
+        self.set_sel(p, Some(id));
+        let t = self.tree.clone().unwrap();
+        let parent = t.node(id).parent;
+        match self.files.panes[p].layout {
+            Layout::Columns => {
+                let chain = self.chain(p);
+                if let Some(k) = chain.iter().position(|&c| c == parent) {
+                    let list = self.list_of(parent, self.files.panes[p].sort);
+                    if let (Some(i), Some(h)) = (list.iter().position(|&x| x == id), self.files.panes[p].columns.get(k)) {
+                        h.scroll_to_item(i, ScrollStrategy::Center);
+                    }
+                }
+            }
+            _ => {
+                let list = self.pane_list(p);
+                if let Some(i) = list.iter().position(|&x| x == id) {
+                    self.files.panes[p].scroll.scroll_to_item(i / self.cols(p), ScrollStrategy::Center);
+                }
+            }
+        }
+        if !t.node(id).is_dir() {
+            self.load_preview(id, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_item(&mut self, p: usize, id: NodeId, cx: &mut Context<Self>) {
         let t = self.tree.clone().unwrap();
         if t.node(id).is_dir() {
-            self.go(id, cx);
-            let first = self.file_list().first().copied();
+            if self.files.panes[p].layout == Layout::Columns {
+                // Columns open in place: show what's inside.
+                let first = self.list_of(id, self.files.panes[p].sort).first().copied();
+                self.pick(p, first.unwrap_or(id), cx);
+                return;
+            }
+            self.p_go(p, id, cx);
+            let first = self.pane_list(p).first().copied();
             if let Some(f) = first {
-                self.pick(f, cx);
+                self.pick(p, f, cx);
             }
         } else {
             cx.open_with_system(&t.path(id));
         }
     }
 
-    /// Arrow keys, Enter and Space while the browser shows. True if used.
+    pub(super) fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        let p = self.files.focus;
+        self.files.panes[p].layout = layout;
+        cx.notify();
+    }
+
+    pub(super) fn zoom_tiles(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.files.tile = (self.files.tile * factor).clamp(TILE_MIN, TILE_MAX);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        self.files.split = !self.files.split;
+        if self.files.split {
+            // The second pane starts where the first is.
+            self.files.panes[1].at = self.at;
+            self.files.panes[1].sel = None;
+            self.files.focus = 1;
+        } else {
+            self.files.focus = 0;
+        }
+        cx.notify();
+    }
+
+    /// Keys while the browser shows. True if used.
     pub(super) fn files_key(&mut self, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
-        if ks.modifiers.alt || ks.modifiers.platform || ks.modifiers.control {
+        let m = &ks.modifiers;
+        let cmd = m.control || m.platform;
+        // ⌘1/2/3 (Ctrl elsewhere): grid, list, columns, as in Finder.
+        if cmd && !m.alt {
+            match ks.key.as_str() {
+                "1" => self.set_layout(Layout::Grid, cx),
+                "2" => self.set_layout(Layout::List, cx),
+                "3" => self.set_layout(Layout::Columns, cx),
+                "i" => {
+                    self.files.info = !self.files.info;
+                    cx.notify();
+                }
+                "=" | "+" if self.files.panes[self.files.focus].layout == Layout::Grid => self.zoom_tiles(1.15, cx),
+                "-" if self.files.panes[self.files.focus].layout == Layout::Grid => self.zoom_tiles(1.0 / 1.15, cx),
+                _ => return false,
+            }
+            return true;
+        }
+        if m.alt || m.platform || m.control {
             return false;
         }
-        let list = self.file_list();
+        match ks.key.as_str() {
+            "f3" => {
+                self.toggle_split(cx);
+                return true;
+            }
+            "tab" if self.files.split => {
+                self.files.focus = 1 - self.files.focus;
+                cx.notify();
+                return true;
+            }
+            _ => {}
+        }
+        let p = self.files.focus;
+        if self.files.panes[p].layout == Layout::Columns {
+            return self.columns_key(p, ks, cx);
+        }
+        let list = self.pane_list(p);
         if list.is_empty() {
             return false;
         }
-        let cols = self.cols() as isize;
-        let cur = self.selected.and_then(|s| list.iter().position(|&x| x == s));
+        let cols = self.cols(p) as isize;
+        let grid = self.files.panes[p].layout == Layout::Grid;
+        let cur = self.p_sel(p).and_then(|s| list.iter().position(|&x| x == s));
         let step: isize = match ks.key.as_str() {
             "down" => cols,
             "up" => -cols,
-            "right" if self.files.grid => 1,
-            "left" if self.files.grid => -1,
+            "right" if grid => 1,
+            "left" if grid => -1,
             "pagedown" => cols * 10,
             "pageup" => -cols * 10,
             "home" => -(list.len() as isize),
             "end" => list.len() as isize,
             "enter" => {
                 if let Some(i) = cur {
-                    self.open_item(list[i], cx);
+                    self.open_item(p, list[i], cx);
                 }
                 return true;
             }
             "space" => {
                 if let Some(i) = cur {
+                    self.files.info = true;
                     self.toggle_play(list[i], None, cx);
                 }
+                return true;
+            }
+            "backspace" if p == 1 => {
+                self.p_up(1, cx);
                 return true;
             }
             _ => return false,
@@ -270,27 +493,73 @@ impl Sift {
             None => 0,
             Some(i) => (i as isize + step).clamp(0, list.len() as isize - 1) as usize,
         };
-        self.pick(list[next], cx);
+        self.pick(p, list[next], cx);
+        true
+    }
+
+    /// Columns: ↑↓ within a column, → into a folder, ← back out.
+    fn columns_key(&mut self, p: usize, ks: &gpui::Keystroke, cx: &mut Context<Self>) -> bool {
+        let t = self.tree.clone().unwrap();
+        let at = self.p_at(p);
+        let sort = self.files.panes[p].sort;
+        let Some(sel) = self.p_sel(p).filter(|&s| t.is_ancestor(at, s)) else {
+            let first = self.list_of(at, sort).first().copied();
+            if let Some(f) = first
+                && matches!(ks.key.as_str(), "down" | "right" | "up" | "left")
+            {
+                self.pick(p, f, cx);
+                return true;
+            }
+            return false;
+        };
+        let parent = t.node(sel).parent;
+        let list = self.list_of(parent, sort);
+        let i = list.iter().position(|&x| x == sel).unwrap_or(0) as isize;
+        let to = |d: isize| list[(i + d).clamp(0, list.len() as isize - 1) as usize];
+        match ks.key.as_str() {
+            "down" => self.pick(p, to(1), cx),
+            "up" => self.pick(p, to(-1), cx),
+            "pagedown" => self.pick(p, to(10), cx),
+            "pageup" => self.pick(p, to(-10), cx),
+            "home" => self.pick(p, to(-(list.len() as isize)), cx),
+            "end" => self.pick(p, to(list.len() as isize), cx),
+            "right" | "enter" if t.node(sel).is_dir() => {
+                let first = self.list_of(sel, sort).first().copied();
+                if let Some(f) = first {
+                    self.pick(p, f, cx);
+                }
+            }
+            "enter" => cx.open_with_system(&t.path(sel)),
+            "left" | "backspace" if parent != at => self.pick(p, parent, cx),
+            "space" => {
+                self.files.info = true;
+                self.toggle_play(sel, None, cx);
+            }
+            _ => return false,
+        }
         true
     }
 
     // ── thumbnails ──────────────────────────────────────────────────────
 
-    fn want_thumb(&mut self, id: NodeId, cx: &mut Context<Self>) {
-        if self.files.thumbs.contains_key(&id) {
-            return;
-        }
+    fn want_thumb(&mut self, id: NodeId, need: u32, cx: &mut Context<Self>) {
         let t = self.tree();
         let m = media_of(t, id);
         if !(m == Media::Image || (m == Media::Video && media::have_ffmpeg())) {
             return;
         }
-        self.files.thumbs.insert(id, Thumb::Loading);
-        self.files.queue.push(id);
+        let e = self.files.thumbs.entry(id).or_default();
+        if e.failed || e.loading || (e.pic.is_some() && e.size >= need) {
+            return;
+        }
+        e.loading = true;
+        self.files.queue.push((id, need));
         // Long scrolls: forget the oldest asks, they're off screen.
         if self.files.queue.len() > 120 {
-            for old in self.files.queue.drain(..40).collect::<Vec<_>>() {
-                self.files.thumbs.remove(&old);
+            for (old, _) in self.files.queue.drain(..40).collect::<Vec<_>>() {
+                if let Some(e) = self.files.thumbs.get_mut(&old) {
+                    e.loading = false;
+                }
             }
         }
         self.pump_thumbs(cx);
@@ -299,7 +568,7 @@ impl Sift {
     fn pump_thumbs(&mut self, cx: &mut Context<Self>) {
         while self.files.busy < THUMB_JOBS {
             // Newest first: what's on screen now.
-            let Some(id) = self.files.queue.pop() else { return };
+            let Some((id, size)) = self.files.queue.pop() else { return };
             let t = self.tree.clone().unwrap();
             let path = t.path(id);
             let m = media_of(&t, id);
@@ -310,8 +579,8 @@ impl Sift {
                     .background_executor()
                     .spawn(async move {
                         match m {
-                            Media::Image => media::picture(&path, THUMB).ok().map(|x| x.0),
-                            _ => media::still(&path, 3.0, THUMB).or_else(|| media::still(&path, 0.0, THUMB)),
+                            Media::Image => media::picture(&path, size).ok().map(|x| x.0),
+                            _ => media::still(&path, 3.0, size).or_else(|| media::still(&path, 0.0, size)),
                         }
                     })
                     .await;
@@ -320,20 +589,28 @@ impl Sift {
                         return;
                     }
                     s.files.busy -= 1;
+                    let now = Instant::now();
+                    let e = s.files.thumbs.entry(id).or_default();
+                    e.loading = false;
                     match pic {
                         Some(p) => {
-                            s.files.thumbs.insert(id, Thumb::Ready(p));
+                            s.files.thumb_bytes += pic_bytes(&p);
+                            if let Some(old) = e.pic.replace(p) {
+                                s.files.thumb_bytes -= pic_bytes(&old);
+                                s.files.graveyard.push((old, now));
+                            }
+                            e.size = size;
+                            s.files.order.retain(|&x| x != id);
                             s.files.order.push_back(id);
-                            while s.files.order.len() > KEEP_THUMBS {
-                                let old = s.files.order.pop_front().unwrap();
-                                if let Some(Thumb::Ready(p)) = s.files.thumbs.remove(&old) {
-                                    s.files.graveyard.push((p, Instant::now()));
+                            while s.files.thumb_bytes > THUMB_BYTES {
+                                let Some(old) = s.files.order.pop_front() else { break };
+                                if let Some(p) = s.files.thumbs.remove(&old).and_then(|t| t.pic) {
+                                    s.files.thumb_bytes -= pic_bytes(&p);
+                                    s.files.graveyard.push((p, now));
                                 }
                             }
                         }
-                        None => {
-                            s.files.thumbs.insert(id, Thumb::Failed);
-                        }
+                        None => e.failed = e.pic.is_none(),
                     }
                     s.pump_thumbs(cx);
                     cx.notify();
@@ -355,12 +632,18 @@ impl Sift {
         }
     }
 
+
     // ── preview ─────────────────────────────────────────────────────────
 
     /// The file whose preview is on screen: the browser's selection, or
     /// a file picked in a chart (shown beside it).
     pub(super) fn shown_file(&self) -> Option<NodeId> {
         let t = self.tree.as_ref()?;
+        if self.chart == Chart::Files {
+            // The info panel shows the focused pane's selection.
+            let s = self.p_sel(self.files.focus).filter(|_| self.files.info)?;
+            return (!t.node(s).is_dir() && t.is_ancestor(self.p_at(self.files.focus), s)).then_some(s);
+        }
         let s = self.selected?;
         (!t.node(s).is_dir() && t.node(s).parent == self.at).then_some(s)
     }
@@ -545,111 +828,303 @@ impl Sift {
 
     pub(super) fn render_files(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.bury(window);
-
-        let list = self.file_list();
-        let n = list.len();
-        let has_preview = self.selected.is_some_and(|s| self.tree().node(s).parent == self.at);
+        let t = self.tree.clone().unwrap();
+        // The second pane's folder went to the Trash: back to the top.
+        let a1 = self.files.panes[1].at;
+        if t.node(a1).has(flags::REMOVED) || t.ancestors(a1).any(|a| t.node(a).has(flags::REMOVED)) {
+            self.files.panes[1].at = ROOT;
+            self.files.panes[1].sel = None;
+        }
+        let focus = self.files.focus;
+        let info_target = self.files.info.then(|| self.p_sel(focus).unwrap_or(self.p_at(focus)));
         let panel = if self.panel_in_files { PANEL_W } else { 40.0 };
-        self.files.list_w = f32::from(window.viewport_size().width) - panel - if has_preview { PREVIEW_W } else { 0.0 };
-        let cols = self.cols();
-        let grid = self.files.grid;
-        let rows = n.div_ceil(cols);
-        let bounds = self.files.bounds.clone();
-        let tracker = canvas(
-            move |b, window, _| {
-                if bounds.get() != b {
-                    bounds.set(b);
-                    window.refresh();
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-
-        let sort_pill = |s: &Self, id: &'static str, label: &'static str, which: Sort| {
-            mini(id, label).when(s.files.sort == which, |d| d.bg(theme::raised()).text_color(theme::text())).on_click(cx.listener(
-                move |s, _, _, cx| {
-                    s.files.sort = which;
-                    cx.notify();
-                },
-            ))
-        };
-        let toolbar = div()
-            .flex_none()
-            .h(px(34.0))
-            .px(px(12.0))
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .border_b_1()
-            .border_color(theme::line())
-            .child(div().text_size(px(11.5)).text_color(theme::faint()).mr(px(4.0)).child("Sort"))
-            .child(sort_pill(self, "sort-size", "Size", Sort::Size))
-            .child(sort_pill(self, "sort-name", "Name", Sort::Name))
-            .child(sort_pill(self, "sort-date", "Date", Sort::Date))
-            .child(sort_pill(self, "sort-kind", "Type", Sort::Kind))
-            .child(div().flex_1())
-            .child(div().text_size(px(11.5)).text_color(theme::faint()).mr(px(8.0)).child(format!("{} items", count(n as u64))))
-            .child(mini("view-list", "List").when(!grid, |d| d.bg(theme::raised()).text_color(theme::text())).on_click(cx.listener(|s, _, _, cx| {
-                s.files.grid = false;
-                cx.notify();
-            })))
-            .child(mini("view-grid", "Grid").when(grid, |d| d.bg(theme::raised()).text_color(theme::text())).on_click(cx.listener(|s, _, _, cx| {
-                s.files.grid = true;
-                cx.notify();
-            })));
-
-        let body = uniform_list(
-            "files",
-            rows,
-            cx.processor(move |s: &mut Self, range: Range<usize>, _window, cx| {
-                let list = s.file_list();
-                let mut out = Vec::new();
-                for r in range {
-                    if grid {
-                        let items: Vec<NodeId> = list.iter().skip(r * cols).take(cols).copied().collect();
-                        for &id in &items {
-                            s.want_thumb(id, cx);
-                        }
-                        out.push(
-                            div()
-                                .w_full()
-                                .h(px(TILE_H))
-                                .px(px(8.0))
-                                .flex()
-                                .children(items.into_iter().map(|id| s.render_tile(id, cx)))
-                                .into_any_element(),
-                        );
-                    } else if let Some(&id) = list.get(r) {
-                        s.want_thumb(id, cx);
-                        out.push(s.render_file_row(id, cx));
-                    }
-                }
-                out
-            }),
-        )
-        .track_scroll(self.files.scroll.clone())
-        .size_full();
-
-        let preview = self.selected.filter(|&s| self.tree().node(s).parent == self.at).map(|id| self.render_preview(id, cx));
+        let total = f32::from(window.viewport_size().width) - panel - if info_target.is_some() { PREVIEW_W } else { 0.0 };
+        let split = self.files.split;
+        let n = if split { 2 } else { 1 };
+        for pane in self.files.panes.iter_mut().take(n) {
+            pane.width = (total - (n - 1) as f32) / n as f32;
+        }
+        let first = self.render_pane(0, cx);
+        let second = split.then(|| self.render_pane(1, cx));
+        let info = info_target.map(|id| self.render_preview(id, cx));
         div()
             .id("files")
             .flex_1()
             .min_h(px(0.0))
             .flex()
+            .child(first)
+            .children(second.map(|s| div().flex().h_full().child(div().w(px(1.0)).h_full().bg(theme::line())).child(s)))
+            .children(info)
+    }
+
+    fn render_pane(&mut self, p: usize, cx: &mut Context<Self>) -> AnyElement {
+        let pane = &self.files.panes[p];
+        let (layout, sort, width) = (pane.layout, pane.sort, pane.width);
+        let focused = self.files.focus == p;
+        let split = self.files.split;
+        let at = self.p_at(p);
+        let list = self.pane_list(p);
+        let n = list.len();
+
+        let slider = (layout == Layout::Grid).then(|| self.render_slider(cx));
+        let info_open = self.files.info;
+        let pill = |id: String, label: &'static str, on: bool| {
+            mini(SharedString::from(id), label).when(on, |d| d.bg(theme::raised()).text_color(theme::text()))
+        };
+        let sort_pill = |label: &'static str, which: Sort| {
+            pill(format!("sort-{p}-{label}"), label, sort == which).on_click(cx.listener(move |s, _, _, cx| {
+                s.files.panes[p].sort = which;
+                cx.notify();
+            }))
+        };
+        let layout_pill = |label: &'static str, which: Layout| {
+            pill(format!("layout-{p}-{label}"), label, layout == which).on_click(cx.listener(move |s, _, _, cx| {
+                s.files.focus = p;
+                s.files.panes[p].layout = which;
+                cx.notify();
+            }))
+        };
+        let t = self.tree.clone().unwrap();
+        let toolbar = div()
+            .flex_none()
+            .h(px(34.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .border_b_1()
+            .border_color(theme::line())
+            .when(split, |d| {
+                d.child(mini(SharedString::from(format!("pane-up-{p}")), "↑").on_click(cx.listener(move |s, _, _, cx| s.p_up(p, cx))))
+                    .child(
+                        div()
+                            .max_w(px((width * 0.3).max(60.0)))
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .mr(px(6.0))
+                            .child(if at == ROOT { t.meta.root_path().display().to_string() } else { t.name_lossy(at).into_owned() }),
+                    )
+            })
+            .when(width > 520.0, |d| d.child(div().text_size(px(11.5)).text_color(theme::faint()).mr(px(3.0)).child("Sort")))
+            .child(sort_pill("Size", Sort::Size))
+            .child(sort_pill("Name", Sort::Name))
+            .child(sort_pill("Date", Sort::Date))
+            .child(sort_pill("Type", Sort::Kind))
+            .child(div().flex_1())
+            .children(slider)
+            .when(width > 640.0, |d| d.child(div().text_size(px(11.5)).text_color(theme::faint()).mx(px(6.0)).child(format!("{} items", count(n as u64)))))
+            .child(layout_pill("Grid", Layout::Grid))
+            .child(layout_pill("List", Layout::List))
+            .child(layout_pill("Columns", Layout::Columns))
+            .when(p + 1 == if split { 2 } else { 1 }, |d| {
+                // The window's toggles sit at the far right.
+                d.child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(theme::line()))
+                    .child(pill("split".into(), "Split", split).on_click(cx.listener(|s, _, _, cx| s.toggle_split(cx))))
+                    .child(pill("info".into(), "Info", info_open).on_click(cx.listener(|s, _, _, cx| {
+                        s.files.info = !s.files.info;
+                        cx.notify();
+                    })))
+            });
+
+        let body: AnyElement = match layout {
+            Layout::Columns => self.render_columns(p, cx),
+            _ => {
+                let cols = self.cols(p);
+                let grid = layout == Layout::Grid;
+                let rows = n.div_ceil(cols);
+                let tile_h = self.files.tile_h();
+                let need = if self.files.tile > 200.0 { THUMB_BIG } else { THUMB_SMALL };
+                uniform_list(
+                    SharedString::from(format!("files-{p}")),
+                    rows,
+                    cx.processor(move |s: &mut Self, range: Range<usize>, _window, cx| {
+                        let list = s.pane_list(p);
+                        let mut out = Vec::new();
+                        for r in range {
+                            if grid {
+                                let items: Vec<NodeId> = list.iter().skip(r * cols).take(cols).copied().collect();
+                                for &id in &items {
+                                    s.want_thumb(id, need, cx);
+                                }
+                                out.push(
+                                    div()
+                                        .w_full()
+                                        .h(px(tile_h))
+                                        .px(px(8.0))
+                                        .flex()
+                                        .children(items.into_iter().map(|id| s.render_tile(p, id, cx)))
+                                        .into_any_element(),
+                                );
+                            } else if let Some(&id) = list.get(r) {
+                                s.want_thumb(id, THUMB_SMALL, cx);
+                                out.push(s.render_file_row(p, id, cx));
+                            }
+                        }
+                        out
+                    }),
+                )
+                .track_scroll(self.files.panes[p].scroll.clone())
+                .size_full()
+                .into_any_element()
+            }
+        };
+
+        div()
+            .id(("pane", p))
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .when(split, |d| d.border_t_2().border_color(if focused { theme::accent() } else { theme::bg() }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                if s.files.focus != p {
+                    s.files.focus = p;
+                    cx.notify();
+                }
+            }))
+            .child(toolbar)
+            .child(div().flex_1().min_h(px(0.0)).relative().child(body).when(n == 0, |d| {
+                d.child(div().absolute().size_full().flex().items_center().justify_center().text_color(theme::faint()).child("Empty"))
+            }))
+            .into_any_element()
+    }
+
+    /// The grid's tile size: − [slider] +.
+    fn render_slider(&self, cx: &mut Context<Self>) -> AnyElement {
+        let frac = (self.files.tile - TILE_MIN) / (TILE_MAX - TILE_MIN);
+        let at = self.files.slider.clone();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .mr(px(6.0))
+            .child(mini("zoom-out", "−").on_click(cx.listener(|s, _, _, cx| s.zoom_tiles(1.0 / 1.2, cx))))
+            .child(
+                div()
+                    .id("zoom-track")
+                    .w(px(84.0))
+                    .h(px(18.0))
+                    .cursor_pointer()
+                    .child(
+                        canvas(
+                            move |b, _, _| at.set(b),
+                            move |b, _, window, _| {
+                                let w = f32::from(b.size.width);
+                                let y = b.origin.y + px(8.0);
+                                window.paint_quad(gpui::fill(Bounds::new(gpui::point(b.origin.x, y), gpui::size(px(w), px(3.0))), theme::raised()).corner_radii(px(1.5)));
+                                window.paint_quad(gpui::fill(Bounds::new(gpui::point(b.origin.x, y), gpui::size(px(w * frac), px(3.0))), theme::accent()).corner_radii(px(1.5)));
+                                window.paint_quad(
+                                    gpui::fill(Bounds::new(gpui::point(b.origin.x + px(w * frac - 6.0), b.origin.y + px(3.5)), gpui::size(px(12.0), px(12.0))), theme::text())
+                                        .corner_radii(px(6.0)),
+                                );
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .on_mouse_down(MouseButton::Left, cx.listener(|s, ev: &MouseDownEvent, _, cx| s.slide(ev.position.x, cx)))
+                    .on_mouse_move(cx.listener(|s, ev: &MouseMoveEvent, _, cx| {
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            s.slide(ev.position.x, cx);
+                        }
+                    })),
+            )
+            .child(mini("zoom-in", "+").on_click(cx.listener(|s, _, _, cx| s.zoom_tiles(1.2, cx))))
+            .into_any_element()
+    }
+
+    fn slide(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        let b = self.files.slider.get();
+        let f = (f32::from(x - b.origin.x) / f32::from(b.size.width).max(1.0)).clamp(0.0, 1.0);
+        self.files.tile = TILE_MIN + f * (TILE_MAX - TILE_MIN);
+        cx.notify();
+    }
+
+    /// Columns: one per folder from the pane's folder to the selection;
+    /// the rightmost ones that fit are shown.
+    fn render_columns(&mut self, p: usize, cx: &mut Context<Self>) -> AnyElement {
+        let chain = self.chain(p);
+        let sort = self.files.panes[p].sort;
+        let fit = ((self.files.panes[p].width / COL_W).floor() as usize).max(1);
+        let start = chain.len().saturating_sub(fit);
+        while self.files.panes[p].columns.len() < chain.len() {
+            self.files.panes[p].columns.push(UniformListScrollHandle::new());
+        }
+        let sel = self.p_sel(p);
+        let mut cols: Vec<AnyElement> = Vec::new();
+        for k in start..chain.len() {
+            let folder = chain[k];
+            let n = self.list_of(folder, sort).len();
+            // The item chosen in this column: the next folder down, or the selection.
+            let chosen = chain.get(k + 1).copied().or(sel.filter(|&s| self.tree().node(s).parent == folder));
+            let active = chain.len() - 1 == k;
+            cols.push(
+                div()
+                    .flex_none()
+                    .w(px(COL_W))
+                    .h_full()
+                    .border_r_1()
+                    .border_color(theme::line())
+                    .child(
+                        uniform_list(
+                            SharedString::from(format!("col-{p}-{k}")),
+                            n,
+                            cx.processor(move |s: &mut Self, range: Range<usize>, _window, cx| {
+                                let list = s.list_of(folder, sort);
+                                range
+                                    .filter_map(|i| list.get(i).copied())
+                                    .map(|id| {
+                                        s.want_thumb(id, THUMB_SMALL, cx);
+                                        s.render_column_row(p, id, chosen == Some(id), active, cx)
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(self.files.panes[p].columns[k].clone())
+                        .size_full(),
+                    )
+                    .into_any_element(),
+            );
+        }
+        div().size_full().flex().overflow_hidden().children(cols).into_any_element()
+    }
+
+    fn render_column_row(&mut self, p: usize, id: NodeId, chosen: bool, active: bool, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.tree.clone().unwrap();
+        let n = t.node(id);
+        let playing = self.files.playing.as_ref().is_some_and(|x| x.id == id);
+        div()
+            .id(("col-row", id as usize))
+            .w_full()
+            .h(px(COL_ROW))
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .cursor_pointer()
+            .when(chosen && active, |d| d.bg(Hsla { a: 0.5, ..theme::accent_dim() }))
+            .when(chosen && !active, |d| d.bg(theme::raised()))
+            .when(!chosen, |d| d.hover(|s| s.bg(theme::raised())))
+            .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| {
+                if ev.click_count() >= 2 && !s.tree().node(id).is_dir() {
+                    s.open_item(p, id, cx);
+                } else {
+                    s.pick(p, id, cx);
+                }
+            }))
+            .child(self.badge(id, 18.0))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .flex()
-                    .flex_col()
-                    .child(toolbar)
-                    .child(div().flex_1().min_h(px(0.0)).relative().child(tracker).child(body).when(n == 0, |d| {
-                        d.child(div().absolute().size_full().flex().items_center().justify_center().text_color(theme::faint()).child("Empty"))
-                    })),
+                    .truncate()
+                    .text_size(px(12.5))
+                    .when(playing, |d| d.text_color(theme::accent()))
+                    .child(t.name_lossy(id).into_owned()),
             )
-            .children(preview)
+            .child(div().flex_none().text_size(px(11.0)).text_color(theme::faint()).child(bytes(n.size())))
+            .when(n.is_dir(), |d| d.child(div().flex_none().text_color(theme::faint()).child("›")))
+            .into_any_element()
     }
 
     /// A small square: the thumbnail, or a tag in the kind's colour.
@@ -676,6 +1151,7 @@ impl Sift {
                 .unwrap_or(theme::accent());
             // A folder: a tab and a body.
             return div()
+                .flex_none()
                 .size(px(size))
                 .flex()
                 .flex_col()
@@ -686,6 +1162,7 @@ impl Sift {
         }
         let c = colors::category_color(kinds::of(t, id));
         div()
+            .flex_none()
             .size(px(size))
             .flex()
             .items_center()
@@ -694,20 +1171,20 @@ impl Sift {
             .bg(Hsla { a: 0.2, ..c })
             .border_1()
             .border_color(Hsla { a: 0.5, ..c })
-            .text_size(px((size * 0.27).clamp(8.0, 22.0)))
+            .text_size(px((size * 0.27).clamp(6.0, 26.0)))
             .font_weight(FontWeight::BOLD)
             .text_color(c)
-            .child(tag(t, id))
+            .child(if size >= 22.0 { tag(t, id) } else { String::new() })
             .into_any_element()
     }
 
-    fn render_file_row(&mut self, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
+    fn render_file_row(&mut self, p: usize, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
         let t = self.tree.clone().unwrap();
         let n = t.node(id);
-        let whole = t.node(self.at).size().max(1);
-        let sel = self.selected == Some(id);
-        let playing = self.files.playing.as_ref().is_some_and(|p| p.id == id);
-        let room = self.files.list_w;
+        let whole = t.node(self.p_at(p)).size().max(1);
+        let sel = self.p_sel(p) == Some(id);
+        let playing = self.files.playing.as_ref().is_some_and(|x| x.id == id);
+        let room = self.files.panes[p].width;
         div()
             .id(("file", id as usize))
             .w_full()
@@ -721,9 +1198,9 @@ impl Sift {
             .when(!sel, |d| d.hover(|s| s.bg(theme::raised())))
             .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
-                    s.open_item(id, cx);
+                    s.open_item(p, id, cx);
                 } else {
-                    s.pick(id, cx);
+                    s.pick(p, id, cx);
                 }
             }))
             .child(self.badge(id, 26.0))
@@ -745,25 +1222,28 @@ impl Sift {
             })
             .when(room > 480.0, |d| d.child(bar(n.size() as f32 / whole as f32, theme::accent(), 50.0)))
             .child(div().flex_none().w(px(72.0)).flex().justify_end().child(bytes(n.size())))
-            .child(div().flex_none().w(px(76.0)).flex().justify_end().text_size(px(11.5)).text_color(theme::faint()).child(age(n.mtime, now())))
+            .when(room > 400.0, |d| {
+                d.child(div().flex_none().w(px(76.0)).flex().justify_end().text_size(px(11.5)).text_color(theme::faint()).child(age(n.mtime, now())))
+            })
             .into_any_element()
     }
 
-    fn render_tile(&mut self, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tile(&mut self, p: usize, id: NodeId, cx: &mut Context<Self>) -> AnyElement {
         let t = self.tree.clone().unwrap();
         let n = t.node(id);
-        let sel = self.selected == Some(id);
+        let sel = self.p_sel(p) == Some(id);
         let m = media_of(&t, id);
         let pic = self.files.thumb(id).cloned();
+        let (tile, art_h) = (self.files.tile, self.files.art_h());
         let art: AnyElement = match pic {
-            Some(p) => img(ImageSource::Render(p)).w_full().h_full().object_fit(ObjectFit::Cover).into_any_element(),
-            None => div().size_full().flex().items_center().justify_center().child(self.badge(id, 58.0)).into_any_element(),
+            Some(pic) => img(ImageSource::Render(pic)).w_full().h_full().object_fit(ObjectFit::Cover).into_any_element(),
+            None => div().size_full().flex().items_center().justify_center().child(self.badge(id, (art_h * 0.52).min(140.0))).into_any_element(),
         };
         div()
             .id(("tile", id as usize))
             .flex_none()
-            .w(px(TILE_W - 8.0))
-            .h(px(TILE_H - 8.0))
+            .w(px(tile - 8.0))
+            .h(px(self.files.tile_h() - 8.0))
             .m(px(4.0))
             .p(px(5.0))
             .flex()
@@ -775,16 +1255,16 @@ impl Sift {
             .when(!sel, |d| d.hover(|s| s.bg(theme::raised())))
             .on_click(cx.listener(move |s, ev: &gpui::ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
-                    s.open_item(id, cx);
+                    s.open_item(p, id, cx);
                 } else {
-                    s.pick(id, cx);
+                    s.pick(p, id, cx);
                 }
             }))
             .child(
                 div()
                     .relative()
                     .w_full()
-                    .h(px(112.0))
+                    .h(px(art_h))
                     .rounded(px(6.0))
                     .overflow_hidden()
                     .bg(theme::panel())
@@ -805,7 +1285,7 @@ impl Sift {
                     }),
             )
             .child(div().text_size(px(11.5)).truncate().when(n.is_dir(), |d| d.font_weight(FontWeight::SEMIBOLD)).child(t.name_lossy(id).into_owned()))
-            .child(div().text_size(px(10.5)).text_color(theme::faint()).child(if n.is_dir() {
+            .child(div().text_size(px(10.5)).text_color(theme::faint()).truncate().child(if n.is_dir() {
                 format!("{}  ·  {} items", bytes(n.size()), count(n.items))
             } else {
                 bytes(n.size())
@@ -949,7 +1429,10 @@ impl Sift {
                     .flex()
                     .flex_wrap()
                     .gap(px(6.0))
-                    .child(button("pv-open", if n.is_dir() { "Open folder" } else { "Open" }).on_click(cx.listener(move |s, _, _, cx| s.open_item(id, cx))))
+                    .child(button("pv-open", if n.is_dir() { "Open folder" } else { "Open" }).on_click(cx.listener(move |s, _, _, cx| {
+                        let p = if s.chart == Chart::Files { s.files.focus } else { 0 };
+                        s.open_item(p, id, cx)
+                    })))
                     .child(button("pv-reveal", "Show in file manager").on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&p1))))
                     .child(button("pv-copy", "Copy path").on_click(cx.listener(move |s, _, _, cx| s.copy(p2.display().to_string(), "path", cx))))
                     .when(!read_only, |d| {

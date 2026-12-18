@@ -110,8 +110,14 @@ Support/sift/scans`, Windows: `%LOCALAPPDATA%\sift\scans`).
 | 1–4 | colour by folder, age, kind, junk |
 | Ctrl + / Ctrl − / Ctrl 0 | label size |
 
-In the file browser: arrows, Page Up/Down, Home/End move; Enter opens;
-Space plays or stops; double-click opens in the system's app. In the search
+The file browser works like Finder: Grid (with a size slider), List, or
+Columns, where each folder opens in a new column to the right. **Split**
+shows two panes side by side, each with its own folder and view; **Info**
+opens or closes the preview panel. Arrows, Page Up/Down, Home/End move
+(in Columns → goes into a folder and ← comes back out); Enter opens;
+Space plays or stops; double-click opens in the system's app.
+Ctrl/⌘ 1, 2, 3: Grid, List, Columns. Ctrl/⌘ I: info panel. Ctrl/⌘ +/−:
+grid size. F3: split. Tab: the other pane. In the search
 box: Shift+arrows select, Ctrl+A all, Ctrl+←/→ by word, Ctrl+C/X/V.
 
 Clicking a file in the rings or treemap shows its preview beside the chart.
