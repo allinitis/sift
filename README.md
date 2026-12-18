@@ -1,0 +1,93 @@
+# sift
+
+See what fills your disk, and what can go. A faster, more truthful
+successor to GNOME's Disk Usage Analyzer (Baobab), for Linux, macOS and
+Windows, in Rust and gpui.
+
+- **Rings and treemap:** both zoom with animation. Colour them by folder,
+  **age** (new is hot, old is cold), **kind** (video, AI models, code …) or
+  **junk**.
+- **Search everything:** results are instant and light up in the chart.
+  `size>1G age>1y kind:video -in:Backups`
+- **Junk, with reasons:** build output of projects you haven't touched,
+  caches, AI models, old installers, unpacked archives, logs, crash dumps.
+  Each finding says how sure it is and how to clear it.
+- **Copies:** folders that are copies of each other (`gnubg` vs
+  `gnubg BACKUP`), and identical files, found by content.
+- **Changes:** what grew since the last scan of the same folder.
+- **Nothing is deleted:** things go to the Trash, with Undo.
+
+## Layout
+
+- `crates/sift-core`: scanner, tree, saved scans, search, junk rules,
+  duplicates, scan comparison, self-test report. No UI.
+- `crates/sift-cli`: the `sift` command.
+- `crates/sift-app`: the window (gpui 0.2.2).
+- `packaging/`: Linux tarball, macOS .app/.dmg, Windows zip.
+- `.github/workflows/build.yml`: builds and tests all three on every push.
+
+## Building
+
+```sh
+cargo build --release
+./target/release/sift-app            # the app
+./target/release/sift-app ~/Music    # straight to scanning a folder
+```
+
+gpui 0.2.2 needs the local `patches/xattr` (see the root `Cargo.toml`).
+
+## The command
+
+```sh
+sift scan ~                       # scan, show 2 levels, save the scan
+sift show --at ~/Documents -d 3
+sift find 'kind:video size>1G age>1y'
+sift junk                         # what can probably go, and how
+sift dupes                        # copied folders, then identical files
+sift diff                         # latest vs the previous scan of that folder
+sift scans                        # saved scans, newest first
+sift self-test ~                  # a report for the developer
+```
+
+Scans are kept in `~/.local/share/sift/scans` (macOS: `~/Library/Application
+Support/sift/scans`, Windows: `%LOCALAPPDATA%\sift\scans`).
+
+### Search
+
+| | |
+|---|---|
+| `report`, `*.iso`, `"two words"` | name contains / glob, any case |
+| `size>500M`, `size<1k` | decimal units; `KiB MiB GiB` for binary |
+| `age>1y`, `age<7d` | modified longer / less ago than (`h d w m y`) |
+| `ext:iso,qcow2` | extensions |
+| `kind:video,model` | video audio image doc archive disk model code program data |
+| `type:dir`, `in:node_modules`, `in:Documents/Work` | |
+| `depth<3`, `junk`, `dupe` | |
+| `-in:.git` | any term negated |
+
+## For testers (macOS and Windows)
+
+1. Download your system's package from the latest build. Test builds are
+   read-only: they never move anything to the Trash.
+2. Open it:
+   - **macOS:** right-click sift → Open the first time. To let it see
+     everything, give it Full Disk Access (System Settings → Privacy &
+     Security).
+   - **Windows:** "More info → Run anyway".
+3. Run `sift self-test` on your home folder and send back the
+   `sift-report-….txt` it writes. It contains folder names and sizes only.
+
+## Numbers
+
+- **On disk** is allocated space (like `du`); **file data** is the file
+  lengths (like `ls -l`).
+- Sizes are decimal (1 GB = 10⁹ bytes), as in Baobab.
+- Extra hard links count once: the first in path order, so totals stay
+  the same from scan to scan.
+- Symlinks are never followed. Other filesystems are not entered; on btrfs
+  that includes subvolumes such as `/home`, as in Baobab.
+
+## Keys (app)
+
+`/` or Ctrl+F search · Esc / Backspace up · T rings ↔ treemap · 1–4 colour
+modes · Home to the top · right-click a chart to go up.

@@ -1,0 +1,18 @@
+[package]
+name = "sift-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Scanner, tree, saved scans and comparison for sift"
+
+[dependencies]
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", features = ["use-std"] }
+lz4_flex = "0.11"
+blake3 = "1"
+dirs = "6"
+sysinfo = { version = "0.37", default-features = false, features = ["disk", "system"] }
+
+[dev-dependencies]
+tempfile = "3"

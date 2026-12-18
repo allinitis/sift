@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/sift-core", "crates/sift-cli", "crates/sift-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+sift-core = { path = "crates/sift-core" }
+
+# gpui 0.2.2 depends (via zed-async-tar) on xattr 0.2.3, which no longer
+# builds against current libc. This local copy (from Dictate/Medipulator)
+# only swaps ENOATTR for ENODATA.
+[patch.crates-io]
+xattr = { path = "patches/xattr" }
+
+[profile.release]
+debug = "line-tables-only"

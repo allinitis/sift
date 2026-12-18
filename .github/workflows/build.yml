@@ -1,0 +1,66 @@
+# Builds and tests sift on Linux, macOS (Apple silicon) and Windows, on
+# GitHub's machines. Runs on every push to main and by hand (Actions →
+# Build → Run workflow); the packages are under the run's Artifacts. A tag
+# like v0.1.0 also makes a draft release with them.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Test builds can't move anything to the Trash. Remove once the
+  # Windows and macOS builds have been tried by people.
+  SIFT_READ_ONLY: "1"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            package: sh packaging/linux/package.sh
+            files: target/package/*.tar.gz
+          - os: macos-latest
+            package: sh packaging/macos/bundle.sh
+            files: target/package/*.dmg
+          - os: windows-latest
+            package: powershell -File packaging/windows/package.ps1
+            files: target/package/*.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libvulkan-dev libfontconfig-dev \
+            libfreetype-dev libdbus-1-dev libssl-dev pkg-config
+      - name: Test
+        run: cargo test --workspace --release
+      - run: cargo build --release --workspace
+      - name: Self-test on this machine
+        shell: bash
+        run: target/release/sift self-test . && cat sift-report-*.txt | head -40
+      - name: Package
+        run: ${{ matrix.package }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sift-${{ runner.os }}
+          path: ${{ matrix.files }}
+      - name: Draft release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          files: ${{ matrix.files }}
