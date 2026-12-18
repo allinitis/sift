@@ -138,8 +138,16 @@ pub struct Sift {
     error: Option<String>,
     /// SIFT_VIEW's at:PATH, applied once a tree is loaded.
     pending_at: Option<PathBuf>,
+    /// SIFT_VIEW's hover:PATH: as if the pointer rested on it.
+    pending_hover: Option<PathBuf>,
     /// What deleting a node would really free (None while measuring).
     space: std::collections::HashMap<NodeId, Option<sift_core::space::Space>>,
+    /// The pointer over the chart, in window coordinates.
+    mouse: Option<Point<Pixels>>,
+    /// Chart labels and the hover card: Ctrl + / Ctrl − / Ctrl 0.
+    label_scale: f32,
+    /// Scroll-wheel travel not yet turned into a zoom step.
+    wheel: f32,
 }
 
 fn home() -> PathBuf {
@@ -202,7 +210,11 @@ impl Sift {
             recent: store::list().unwrap_or_default(),
             error: None,
             pending_at: None,
+            pending_hover: None,
             space: Default::default(),
+            mouse: None,
+            label_scale: 1.0,
+            wheel: 0.0,
         };
         // For screenshots and testing: SIFT_VIEW=treemap,age,junk,search:size>1G
         if let Ok(v) = std::env::var("SIFT_VIEW") {
@@ -221,6 +233,8 @@ impl Sift {
                         s.search = Field::new(&p[7..]);
                     }
                     p if p.starts_with("at:") => s.pending_at = Some(PathBuf::from(&p[3..])),
+                    p if p.starts_with("hover:") => s.pending_hover = Some(PathBuf::from(&p[6..])),
+                    p if p.starts_with("scale:") => s.label_scale = p[6..].parse().unwrap_or(1.0),
                     _ => {}
                 }
             }
@@ -329,6 +343,31 @@ impl Sift {
         self.analyse(cx);
         if !self.search.text.is_empty() {
             self.run_search(cx);
+        }
+        if let Some(p) = self.pending_hover.take() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(3200)).await;
+                this.update(cx, |s, cx| {
+                    let Some(id) = s.tree.as_ref().and_then(|t| t.find(&p)) else { return };
+                    let b = s.chart_bounds.get();
+                    let at = match s.chart {
+                        Chart::Rings => s.segs.iter().find(|g| g.id == id).map(|g| {
+                            let geo = rings::Geo::new(b);
+                            let (r0, r1) = geo.radii(g.depth as f32);
+                            let a = (g.a0 + g.a1) / 2.0 - std::f32::consts::FRAC_PI_2;
+                            ((r0 + r1) / 2.0 * a.cos() + geo.cx, (r0 + r1) / 2.0 * a.sin() + geo.cy)
+                        }),
+                        Chart::Treemap => s.cells.iter().find(|c| c.id == id).map(|c| (c.r.x + c.r.w / 2.0, c.r.y + c.r.h / 2.0)),
+                    };
+                    if let Some((x, y)) = at {
+                        s.hover = Some(id);
+                        s.mouse = Some(gpui::point(px(x), px(y)));
+                        cx.notify();
+                    }
+                })
+                .ok();
+            })
+            .detach();
         }
         if let Some(p) = self.pending_at.take() {
             // Let the chart get its size first, then zoom, as a click would.
@@ -627,8 +666,12 @@ impl Sift {
     }
 
     fn on_chart_move(&mut self, ev: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.mouse = Some(ev.position);
         if self.zoom.is_some() {
             return;
+        }
+        if self.hover.is_some() {
+            cx.notify(); // the card follows the pointer
         }
         let h = match self.chart_hit(ev.position) {
             Some(rings::Hit::Seg(id)) => Some(id),
@@ -656,6 +699,36 @@ impl Sift {
                 }
             }
             None => {}
+        }
+    }
+
+    /// The wheel zooms like a map: up goes one level toward the pointer,
+    /// down goes one level out.
+    fn on_chart_wheel(&mut self, ev: &gpui::ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let dy = f32::from(ev.delta.pixel_delta(px(40.0)).y);
+        if self.zoom.is_some() {
+            self.wheel = 0.0;
+            return;
+        }
+        self.wheel += dy;
+        if self.wheel.abs() < 40.0 {
+            return;
+        }
+        let inward = self.wheel > 0.0;
+        self.wheel = 0.0;
+        if !inward {
+            self.up(cx);
+            return;
+        }
+        let Some(rings::Hit::Seg(id)) = self.chart_hit(ev.position) else { return };
+        let t = self.tree.clone().unwrap();
+        // The ancestor of `id` just below the folder in focus.
+        let step = std::iter::once(id).chain(t.ancestors(id)).find(|&a| t.node(a).parent == self.at);
+        if let Some(step) = step
+            && t.node(step).is_dir()
+            && t.node(step).child_count > 0
+        {
+            self.go(step, cx);
         }
     }
 
@@ -792,6 +865,15 @@ impl Sift {
             return;
         }
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        if ctrl && matches!(ks.key.as_str(), "=" | "+" | "-" | "0") {
+            self.label_scale = match ks.key.as_str() {
+                "-" => (self.label_scale - 0.15).max(0.8),
+                "0" => 1.0,
+                _ => (self.label_scale + 0.15).min(2.0),
+            };
+            cx.notify();
+            return;
+        }
         if ctrl && ks.key == "f" || (!self.searching && ks.key == "/") {
             self.searching = true;
             cx.notify();
@@ -1501,19 +1583,25 @@ impl Sift {
             match chart {
                 Chart::Rings => {
                     let g = rings::Geo::new(b);
-                    for (id, x, y, w) in rings::label_spots(&g, &segs) {
+                    let k = self.label_scale;
+                    for (i, x, y, w) in rings::label_spots(&g, &segs, k) {
+                        let id = segs[i].id;
+                        let ink = theme::ink_on(colors[i]);
+                        let Some(name) = rings::fit_name(&tree.name_lossy(id), w, k) else { continue };
                         labels.push(
                             div()
                                 .absolute()
                                 .left(px(x - ox - w / 2.0))
-                                .top(px(y - oy - 8.0))
+                                .top(px(y - oy - 8.0 * k))
                                 .w(px(w))
+                                .h(px(16.0 * k))
                                 .flex()
+                                .items_center()
                                 .justify_center()
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(hsla(0.0, 0.0, 1.0, 0.92))
-                                .child(div().truncate().child(tree.name_lossy(id).into_owned()))
+                                .text_size(px(11.5 * k))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink)
+                                .child(name)
                                 .into_any_element(),
                         );
                     }
@@ -1544,10 +1632,13 @@ impl Sift {
                     );
                 }
                 Chart::Treemap => {
-                    for (ci, c) in treemap::label_cells(&cells) {
+                    let k = self.label_scale;
+                    for (ci, c) in treemap::label_cells(&cells, k) {
                         let r = c.r;
-                        let tile = colors[ci];
-                        let ink = if tile.l > 0.55 && tile.a > 0.5 { hsla(0.0, 0.0, 0.05, 0.82) } else { hsla(0.0, 0.0, 1.0, 0.9) };
+                        // The tile's lighter corner, where the name sits.
+                        let mut tile = colors[ci];
+                        tile.l = (tile.l + 0.1).min(0.9);
+                        let ink = theme::ink_on(tile);
                         let ink_dim = Hsla { a: ink.a * 0.7, ..ink };
                         let name = tree.name_lossy(c.id).into_owned();
                         let sz = bytes(tree.node(c.id).size());
@@ -1559,6 +1650,7 @@ impl Sift {
                                 .w(px(r.w - 10.0))
                                 .h(px(treemap::HEADER - 2.0))
                                 .flex()
+                                .items_center()
                                 .gap(px(6.0))
                                 .text_size(px(11.0))
                                 .text_color(hsla(0.0, 0.0, 1.0, 0.88))
@@ -1572,10 +1664,10 @@ impl Sift {
                                 .w(px(r.w - 10.0))
                                 .flex()
                                 .flex_col()
-                                .text_size(px(11.0))
+                                .text_size(px(11.5 * k))
                                 .text_color(ink)
                                 .child(div().truncate().font_weight(FontWeight::SEMIBOLD).child(name))
-                                .when(r.h > 36.0, |d| d.child(div().truncate().text_color(ink_dim).child(sz)))
+                                .when(r.h > 38.0 * k, |d| d.child(div().truncate().text_color(ink_dim).child(sz)))
                         };
                         labels.push(el.into_any_element());
                     }
@@ -1594,14 +1686,152 @@ impl Sift {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_chart_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::on_chart_down))
             .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), cx.listener(Self::on_chart_down))
+            .on_scroll_wheel(cx.listener(Self::on_chart_wheel))
             .on_hover(cx.listener(|s, h: &bool, _, cx| {
-                if !*h && s.hover.is_some() {
-                    s.hover = None;
+                if !*h {
+                    s.mouse = None;
+                    if s.hover.is_some() {
+                        s.hover = None;
+                    }
                     cx.notify();
                 }
             }))
             .child(painted)
             .children(labels)
+            .children(if animating { None } else { self.render_card() })
+    }
+
+    /// The card beside the pointer: what's under it, in full.
+    fn render_card(&self) -> Option<AnyElement> {
+        let id = self.hover?;
+        let mouse = self.mouse?;
+        let t = self.tree();
+        let b = self.chart_bounds.get();
+        let k = self.label_scale;
+        let (mx, my) = (f32::from(mouse.x - b.origin.x), f32::from(mouse.y - b.origin.y));
+        let (bw, bh) = (f32::from(b.size.width), f32::from(b.size.height));
+        let w = 280.0 * k;
+        let n = t.node(id);
+        let here = t.node(self.at).size().max(1);
+        let share = n.size() as f64 / here as f64;
+        let parent = t.node(id).parent;
+        let parent_share = if parent != sift_core::tree::NO_NODE && parent != self.at {
+            Some((n.size() as f64 / t.node(parent).size().max(1) as f64, t.name_lossy(parent).into_owned()))
+        } else {
+            None
+        };
+        let where_ = {
+            // The end of a long path says where it is; keep that.
+            let p = t.path(parent.min(id)).display().to_string();
+            let max = (44.0 * k) as usize;
+            let n = p.chars().count();
+            if n > max { format!("…{}", p.chars().skip(n - max + 1).collect::<String>()) } else { p }
+        };
+        let accent = match self.chart {
+            Chart::Rings => self.segs.iter().position(|s| s.id == id).map(|i| self.colors_for(std::iter::once((id, self.segs[i].hue, self.segs[i].depth)))[0]),
+            Chart::Treemap => self.cells.iter().position(|c| c.id == id).map(|i| self.colors_for(std::iter::once((id, self.cells[i].hue, self.cells[i].depth)))[0]),
+        }
+        .unwrap_or(theme::accent());
+        let finding = self.a.junk.iter().flatten().find(|f| f.node == id || t.is_ancestor(f.node, id));
+        let mut facts: Vec<String> = Vec::new();
+        if n.is_dir() {
+            facts.push(format!("{} items", count(n.items)));
+            if let Some(kinds) = &self.a.kinds
+                && let Some(&(c, sh)) = kinds.get(id as usize)
+                && sh >= 128
+                && c != Category::Other
+            {
+                facts.push(format!("mostly {} ({}%)", c.name().to_lowercase(), sh as u32 * 100 / 255));
+            }
+        } else {
+            facts.push(kinds::of(t, id).name().to_string());
+            if n.apparent != n.allocated {
+                facts.push(format!("{} of data", bytes(n.apparent)));
+            }
+        }
+        facts.push(format!("modified {}", age(n.mtime, now()).to_lowercase()));
+        let inside: Vec<(String, u64)> = if n.is_dir() {
+            t.children(id)
+                .filter(|&c| !t.node(c).has(flags::REMOVED) && t.node(c).size() > 0)
+                .take(4)
+                .map(|c| (t.name_lossy(c).into_owned() + if t.node(c).is_dir() { "/" } else { "" }, t.node(c).size()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let biggest = inside.first().map(|x| x.1).unwrap_or(1).max(1);
+        let size_txt = |v: f32| px(v * k);
+        // Right of the pointer, or left when there's no room; below, or above.
+        let left = if mx + 22.0 + w < bw { mx + 22.0 } else { (mx - 22.0 - w).max(4.0) };
+        let card = div()
+            .absolute()
+            .left(px(left))
+            .w(px(w))
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .rounded(px(10.0))
+            .bg(hsla(228.0 / 360.0, 0.2, 0.11, 1.0))
+            .border_1()
+            .border_color(theme::line())
+            .shadow_lg()
+            .text_size(size_txt(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_none().size(px(10.0 * k)).rounded(px(3.0)).bg(accent))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(size_txt(13.5)).line_clamp(2).child(
+                        if id == ROOT { t.meta.root_path().display().to_string() } else { t.name_lossy(id).into_owned() + if n.is_dir() { "/" } else { "" } },
+                    )),
+            )
+            .child(div().text_size(size_txt(11.0)).text_color(theme::faint()).truncate().child(where_))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.0))
+                    .child(div().text_size(size_txt(20.0)).font_weight(FontWeight::BOLD).child(bytes(n.size())))
+                    .child(div().text_color(theme::muted()).child(format!("{:.1}% of {}", share * 100.0, if self.at == ROOT { "all".into() } else { t.name_lossy(self.at).into_owned() }))),
+            )
+            .child(bar(share as f32, accent, w - 24.0))
+            .children(parent_share.map(|(p, name)| div().text_size(size_txt(11.0)).text_color(theme::faint()).child(format!("{:.1}% of {name}", p * 100.0))))
+            .child(div().text_color(theme::muted()).child(facts.join("  ·  ")))
+            .when(!inside.is_empty(), |d| {
+                d.child(div().mt(px(2.0)).text_size(size_txt(10.5)).text_color(theme::faint()).child("BIGGEST INSIDE")).children(inside.into_iter().map(
+                    |(name, sz)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .text_size(size_txt(11.5))
+                            .child(div().flex_1().min_w(px(0.0)).truncate().child(name))
+                            .child(bar(sz as f32 / biggest as f32, Hsla { a: 0.7, ..accent }, 48.0))
+                            .child(div().flex_none().w(px(62.0 * k)).flex().justify_end().text_color(theme::muted()).child(bytes(sz)))
+                    },
+                ))
+            })
+            .children(finding.map(|f| {
+                div()
+                    .mt(px(2.0))
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(Hsla { a: 0.12, ..theme::safety(f.safety()) })
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::safety(f.safety())).child(format!("{} · {}", f.rule.title, f.safety().name())))
+                    .child(div().text_size(size_txt(11.0)).text_color(theme::muted()).child(f.rule.why))
+            }))
+            .child(div().text_size(size_txt(10.5)).text_color(theme::faint()).child(if n.is_dir() && n.child_count > 0 {
+                "click to open  ·  scroll to zoom"
+            } else {
+                "click to select"
+            }));
+        let card = if my < bh * 0.55 { card.top(px(my + 18.0)) } else { card.bottom(px(bh - my + 18.0)) };
+        Some(card.into_any_element())
     }
 
     fn render_info(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2086,7 +2316,7 @@ impl Sift {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(div().flex_shrink_0().max_w(px(if sub.is_some() { 190.0 } else { 400.0 })).truncate()
+                            .child(div().flex_shrink().min_w(px(0.0)).max_w(px(if sub.is_some() { 190.0 } else { 400.0 })).truncate()
                                 .when(n.is_dir(), |d| d.font_weight(FontWeight::SEMIBOLD))
                                 .child(format!("{}{}", tree.name_lossy(id), if n.is_dir() { "/" } else { "" })))
                             .children(sub.map(|s| div().flex_1().min_w(px(0.0)).truncate().text_size(px(11.5)).text_color(theme::faint()).child(s))),

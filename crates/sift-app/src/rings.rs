@@ -197,23 +197,70 @@ pub fn hit(g: &Geo, segs: &[Seg], x: f32, y: f32) -> Option<Hit> {
     segs.iter().find(|s| s.depth as usize == depth && s.a0 <= a && a < s.a1).map(|s| Hit::Seg(s.id))
 }
 
-/// Where names fit: the centre of wide segments in the first two rings.
-pub fn label_spots(g: &Geo, segs: &[Seg]) -> Vec<(NodeId, f32, f32, f32)> {
-    let mut spots: Vec<(f32, (NodeId, f32, f32, f32))> = segs
+/// Where names fit, as (index into `segs`, centre x, centre y, width).
+/// A label is level text, so on the sides of the rings it gets the ring's
+/// thickness, not the arc's length; labels that would overlap are dropped,
+/// the biggest segments first.
+pub fn label_spots(g: &Geo, segs: &[Seg], scale: f32) -> Vec<(usize, f32, f32, f32)> {
+    let text_h = 15.0 * scale;
+    let mut cands: Vec<(f32, usize, f32, f32, f32)> = segs
         .iter()
-        .filter(|s| s.depth <= 2 && g.ring >= 16.0)
-        .filter_map(|s| {
+        .enumerate()
+        .filter(|(_, s)| s.depth <= 3 && g.ring >= text_h + 4.0)
+        .filter_map(|(i, s)| {
             let (r0, r1) = g.radii(s.depth as f32);
             let rm = (r0 + r1) / 2.0;
-            let arc = (s.a1 - s.a0) * rm;
-            if arc < 58.0 {
+            let thick = r1 - r0;
+            // Level text fits best where the ring runs level (top and
+            // bottom): try spots along the segment, keep the widest.
+            let mut best: Option<(f32, f32, f32)> = None; // (w, h, angle)
+            for k in 0..=16 {
+                let t = s.a0 + (s.a1 - s.a0) * k as f32 / 16.0;
+                let a = t - FRAC_PI_2;
+                let (sa, ca) = (a.sin().abs().max(1e-3), a.cos().abs().max(1e-3));
+                let room = (t - s.a0).min(s.a1 - t) * rm; // arc to the nearer edge
+                let w = (thick / ca).min(2.0 * room / sa) - 8.0;
+                let h = (thick / sa).min(2.0 * room / ca);
+                if h >= text_h && best.is_none_or(|b| w > b.0) {
+                    best = Some((w, h, a));
+                }
+            }
+            let (w, _, a) = best?;
+            if w < 40.0 * scale {
                 return None;
             }
-            let a = (s.a0 + s.a1) / 2.0 - FRAC_PI_2;
-            let w = arc.min(if s.depth == 1 { 130.0 } else { 110.0 });
-            Some((arc, (s.id, g.cx + rm * a.cos(), g.cy + rm * a.sin(), w)))
+            let w = w.min(150.0 * scale);
+            Some(((s.a1 - s.a0) * rm * thick, i, g.cx + rm * a.cos(), g.cy + rm * a.sin(), w))
         })
         .collect();
-    spots.sort_by(|a, b| b.0.total_cmp(&a.0));
-    spots.into_iter().take(18).map(|x| x.1).collect()
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut out = Vec::new();
+    for (_, i, x, y, w) in cands {
+        let r = (x - w / 2.0, y - text_h / 2.0, w, text_h);
+        if placed.iter().any(|p| r.0 < p.0 + p.2 && p.0 < r.0 + r.2 && r.1 < p.1 + p.3 && p.1 < r.1 + r.3) {
+            continue;
+        }
+        placed.push(r);
+        out.push((i, x, y, w));
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    out
+}
+
+/// `name` cut to fit `w` pixels of 11.5 px text (times `scale`), with an
+/// ellipsis; None when too little would be left to recognise.
+pub fn fit_name(name: &str, w: f32, scale: f32) -> Option<String> {
+    let per = 6.6 * scale;
+    let fits = (w / per).floor() as usize;
+    let n = name.chars().count();
+    if n <= fits {
+        return Some(name.to_string());
+    }
+    if fits < 5 {
+        return None;
+    }
+    Some(name.chars().take(fits - 1).collect::<String>() + "…")
 }

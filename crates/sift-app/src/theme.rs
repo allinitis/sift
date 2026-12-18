@@ -55,3 +55,17 @@ pub fn safety(s: sift_core::junk::Safety) -> Hsla {
         Review => hsla(285.0 / 360.0, 0.55, 0.66, 1.0),
     }
 }
+
+/// How bright a colour looks (0..1), painted over the background: yellow
+/// is far brighter than blue at the same HSL lightness.
+pub fn luminance(c: Hsla) -> f32 {
+    let lin = |v: f32| if v <= 0.04 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let (fg, back) = (c.to_rgb(), bg().to_rgb());
+    let mix = |f: f32, b: f32| f * c.a + b * (1.0 - c.a);
+    0.2126 * lin(mix(fg.r, back.r)) + 0.7152 * lin(mix(fg.g, back.g)) + 0.0722 * lin(mix(fg.b, back.b))
+}
+
+/// Text that reads on `c`: near-black on bright colours, white on dark.
+pub fn ink_on(c: Hsla) -> Hsla {
+    if luminance(c) > 0.30 { hsla(0.0, 0.0, 0.06, 0.9) } else { hsla(0.0, 0.0, 1.0, 0.95) }
+}

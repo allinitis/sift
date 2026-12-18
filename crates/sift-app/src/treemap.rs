@@ -234,10 +234,10 @@ pub fn hit(cells: &[Cell], x: f32, y: f32) -> Option<NodeId> {
 }
 
 /// Cells big enough to carry a name, with their index.
-pub fn label_cells(cells: &[Cell]) -> impl Iterator<Item = (usize, &Cell)> {
+pub fn label_cells(cells: &[Cell], scale: f32) -> impl Iterator<Item = (usize, &Cell)> {
     cells
         .iter()
         .enumerate()
-        .filter(|(_, c)| (c.header && c.r.w >= 56.0) || (!c.frame && c.r.w >= 64.0 && c.r.h >= 30.0))
+        .filter(move |(_, c)| (c.header && c.r.w >= 56.0) || (!c.frame && c.r.w >= 64.0 * scale && c.r.h >= 30.0 * scale))
         .take(160)
 }
