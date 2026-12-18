@@ -13,6 +13,10 @@ path = "src/main.rs"
 sift-core.workspace = true
 gpui = "0.2.2"
 trash = "5"
+# Previews: pictures decoded here; video and sound go through ffmpeg.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "tga", "qoi"] }
+# Playing sound in the preview (as Medipulator does).
+cpal = "0.18"
 
 [dev-dependencies]
 tempfile = "3"

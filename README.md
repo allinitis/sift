@@ -7,6 +7,12 @@ Windows, in Rust and gpui.
 - **Rings and treemap:** both zoom with animation. Colour them by folder,
   **age** (new is hot, old is cold), **kind** (video, AI models, code …) or
   **junk**.
+- **Hover anything:** a card by the pointer with its size, share, age, what
+  fills it and its biggest contents. Scroll to zoom in and out like a map.
+- **A file browser with previews:** the folder as a list or a grid of
+  thumbnails, listed straight from the scan. Photos (turned the right way up),
+  video stills you can scrub, sound with a waveform you can play, the start of
+  text and code. Video and sound need ffmpeg installed.
 - **Search everything:** results are instant and light up in the chart.
   `size>1G age>1y kind:video -in:Backups`
 - **Junk, with reasons:** build output of projects you haven't touched,
@@ -89,5 +95,9 @@ Support/sift/scans`, Windows: `%LOCALAPPDATA%\sift\scans`).
 
 ## Keys (app)
 
-`/` or Ctrl+F search · Esc / Backspace up · T rings ↔ treemap · 1–4 colour
-modes · Home to the top · right-click a chart to go up.
+`/` or Ctrl+F search · Esc / Backspace up · T rings → treemap → files ·
+1–4 colour modes · Home to the top · right-click a chart, or scroll down, to
+go up · Ctrl + / Ctrl − / Ctrl 0 label size.
+
+In the file browser: arrows move, Enter opens, Space plays or stops sound,
+double-click opens with the system's app.

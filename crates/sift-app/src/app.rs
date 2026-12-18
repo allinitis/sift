@@ -1,6 +1,8 @@
 //! The window: a panel of lists on the left (contents, search results,
 //! junk, duplicates, changes), the chart on the right.
 
+mod files;
+
 use crate::anim::Tween;
 use crate::clean;
 use crate::colors::{self, Highlight, JunkInfo, Mode, Paint};
@@ -39,6 +41,7 @@ const EDGE: f32 = 5.0;
 enum Chart {
     Rings,
     Treemap,
+    Files,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -140,6 +143,8 @@ pub struct Sift {
     pending_at: Option<PathBuf>,
     /// SIFT_VIEW's hover:PATH: as if the pointer rested on it.
     pending_hover: Option<PathBuf>,
+    /// SIFT_VIEW's pick:PATH: selected in the browser.
+    pending_pick: Option<PathBuf>,
     /// What deleting a node would really free (None while measuring).
     space: std::collections::HashMap<NodeId, Option<sift_core::space::Space>>,
     /// The pointer over the chart, in window coordinates.
@@ -148,6 +153,13 @@ pub struct Sift {
     label_scale: f32,
     /// Scroll-wheel travel not yet turned into a zoom step.
     wheel: f32,
+    /// The file browser's state.
+    files: files::Files,
+    /// Bumped when things are trashed or put back.
+    tree_edits: u64,
+    /// The panel beside the file browser (folded away by default: the
+    /// browser shows the same contents).
+    panel_in_files: bool,
 }
 
 fn home() -> PathBuf {
@@ -211,10 +223,14 @@ impl Sift {
             error: None,
             pending_at: None,
             pending_hover: None,
+            pending_pick: None,
             space: Default::default(),
             mouse: None,
             label_scale: 1.0,
             wheel: 0.0,
+            files: files::Files::default(),
+            tree_edits: 0,
+            panel_in_files: false,
         };
         // For screenshots and testing: SIFT_VIEW=treemap,age,junk,search:size>1G
         if let Ok(v) = std::env::var("SIFT_VIEW") {
@@ -222,6 +238,9 @@ impl Sift {
                 match part {
                     "rings" => s.chart = Chart::Rings,
                     "treemap" => s.chart = Chart::Treemap,
+                    "files" => s.chart = Chart::Files,
+                    "grid" => s.files.grid = true,
+                    p if p.starts_with("pick:") => s.pending_pick = Some(PathBuf::from(&p[5..])),
                     "folders" => s.mode = Mode::Folders,
                     "age" => s.mode = Mode::Age,
                     "kind" => s.mode = Mode::Kind,
@@ -336,6 +355,7 @@ impl Sift {
         self.hi = None;
         self.checked.clear();
         self.space.clear();
+        self.files.reset();
         self.stage = Stage::Ready;
         if self.tab == Tab::Search && self.search.text.is_empty() {
             self.tab = Tab::Browse;
@@ -343,6 +363,18 @@ impl Sift {
         self.analyse(cx);
         if !self.search.text.is_empty() {
             self.run_search(cx);
+        }
+        if let Some(p) = self.pending_pick.take() {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(2500)).await;
+                this.update(cx, |s, cx| {
+                    if let Some(id) = s.tree.as_ref().and_then(|t| t.find(&p)) {
+                        s.pick(id, cx);
+                    }
+                })
+                .ok();
+            })
+            .detach();
         }
         if let Some(p) = self.pending_hover.take() {
             cx.spawn(async move |this, cx| {
@@ -358,6 +390,7 @@ impl Sift {
                             ((r0 + r1) / 2.0 * a.cos() + geo.cx, (r0 + r1) / 2.0 * a.sin() + geo.cy)
                         }),
                         Chart::Treemap => s.cells.iter().find(|c| c.id == id).map(|c| (c.r.x + c.r.w / 2.0, c.r.y + c.r.h / 2.0)),
+                        Chart::Files => None,
                     };
                     if let Some((x, y)) = at {
                         s.hover = Some(id);
@@ -662,6 +695,7 @@ impl Sift {
         match self.chart {
             Chart::Rings => rings::hit(&rings::Geo::new(self.chart_bounds.get()), &self.segs, x, y),
             Chart::Treemap => treemap::hit(&self.cells, x, y).map(rings::Hit::Seg),
+            Chart::Files => None,
         }
     }
 
@@ -822,6 +856,7 @@ impl Sift {
 
     /// Sizes changed: redo layouts and the junk colouring (cheap), keep the rest.
     fn after_tree_change(&mut self) {
+        self.tree_edits += 1;
         self.segs_key = None;
         self.cells_key = None;
         let tree = self.tree.clone().unwrap();
@@ -865,6 +900,9 @@ impl Sift {
             return;
         }
         let ctrl = ks.modifiers.control || ks.modifiers.platform;
+        if self.chart == Chart::Files && !ctrl && !self.searching && self.files_key(ks, cx) {
+            return;
+        }
         if ctrl && matches!(ks.key.as_str(), "=" | "+" | "-" | "0") {
             self.label_scale = match ks.key.as_str() {
                 "-" => (self.label_scale - 0.15).max(0.8),
@@ -907,7 +945,11 @@ impl Sift {
             "left" if ks.modifiers.alt => self.up(cx),
             "up" if ks.modifiers.alt => self.up(cx),
             "t" => {
-                self.chart = if self.chart == Chart::Rings { Chart::Treemap } else { Chart::Rings };
+                self.chart = match self.chart {
+                    Chart::Rings => Chart::Treemap,
+                    Chart::Treemap => Chart::Files,
+                    Chart::Files => Chart::Rings,
+                };
                 cx.notify();
             }
             "1" | "2" | "3" | "4" => {
@@ -1283,6 +1325,10 @@ impl Sift {
                         .child(pill("chart-map", "Treemap", self.chart == Chart::Treemap).on_click(cx.listener(|s, _, _, cx| {
                             s.chart = Chart::Treemap;
                             cx.notify();
+                        })))
+                        .child(pill("chart-files", "Files", self.chart == Chart::Files).on_click(cx.listener(|s, _, _, cx| {
+                            s.chart = Chart::Files;
+                            cx.notify();
                         }))),
                 )
                 .child(div().flex().gap(px(2.0)).p(px(2.0)).rounded(px(9.0)).bg(theme::bg()).children(Mode::ALL.iter().map(|&m| {
@@ -1463,10 +1509,30 @@ impl Sift {
 
     fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_layouts();
+        let panel = if self.chart != Chart::Files || self.panel_in_files {
+            self.render_panel(cx).into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .w(px(40.0))
+                .h_full()
+                .pt(px(8.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .bg(theme::panel())
+                .border_r_1()
+                .border_color(theme::line())
+                .child(mini("show-panel", "›").on_click(cx.listener(|s, _, _, cx| {
+                    s.panel_in_files = true;
+                    cx.notify();
+                })))
+                .into_any_element()
+        };
         div()
             .size_full()
             .flex()
-            .child(self.render_panel(cx))
+            .child(panel)
             .child(
                 div()
                     .flex_1()
@@ -1474,7 +1540,11 @@ impl Sift {
                     .flex()
                     .flex_col()
                     .child(self.render_crumbs(cx))
-                    .child(self.render_chart(window, cx))
+                    .child(if self.chart == Chart::Files {
+                        self.render_files(window, cx).into_any_element()
+                    } else {
+                        self.render_chart(window, cx).into_any_element()
+                    })
                     .child(self.render_info(cx))
                     .child(self.render_status()),
             )
@@ -1552,7 +1622,7 @@ impl Sift {
         let cells = self.cells.clone();
         let colors: Rc<Vec<Hsla>> = Rc::new(match chart {
             Chart::Rings => self.colors_for(segs.iter().map(|s| (s.id, s.hue, s.depth))),
-            Chart::Treemap => self.colors_for(cells.iter().map(|c| (c.id, c.hue, c.depth))),
+            Chart::Treemap | Chart::Files => self.colors_for(cells.iter().map(|c| (c.id, c.hue, c.depth))),
         });
         let neutral = self.mode != Mode::Folders;
         let painted = {
@@ -1569,6 +1639,7 @@ impl Sift {
                 move |bounds, _, window, _| match chart {
                     Chart::Rings => rings::paint(window, &rings::Geo::new(bounds), &segs, &colors, zoom_rings, t, hover),
                     Chart::Treemap => treemap::paint(window, rect_of(bounds), &cells, &colors, zoom_map, hover, neutral),
+                    Chart::Files => {}
                 },
             )
             .absolute()
@@ -1631,6 +1702,7 @@ impl Sift {
                             .into_any_element(),
                     );
                 }
+                Chart::Files => {}
                 Chart::Treemap => {
                     let k = self.label_scale;
                     for (ci, c) in treemap::label_cells(&cells, k) {
@@ -1730,6 +1802,7 @@ impl Sift {
         let accent = match self.chart {
             Chart::Rings => self.segs.iter().position(|s| s.id == id).map(|i| self.colors_for(std::iter::once((id, self.segs[i].hue, self.segs[i].depth)))[0]),
             Chart::Treemap => self.cells.iter().position(|c| c.id == id).map(|i| self.colors_for(std::iter::once((id, self.cells[i].hue, self.cells[i].depth)))[0]),
+            Chart::Files => None,
         }
         .unwrap_or(theme::accent());
         let finding = self.a.junk.iter().flatten().find(|f| f.node == id || t.is_ancestor(f.node, id));
@@ -2039,6 +2112,12 @@ impl Sift {
             .overflow_hidden()
             .border_b_1()
             .border_color(theme::line())
+            .when(self.chart == Chart::Files, |d| {
+                d.child(mini("hide-panel", "‹").on_click(cx.listener(|s, _, _, cx| {
+                    s.panel_in_files = false;
+                    cx.notify();
+                })))
+            })
             .child(tab(self, "tab-browse", "Contents".into(), Tab::Browse))
             .when(self.found.is_some() || !self.search.text.is_empty(), |d| {
                 d.child(tab(self, "tab-search", match &self.found {
